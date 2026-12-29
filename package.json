@@ -1,8 +1,8 @@
 {
   "name": "swidex",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
-  "description": "A small macOS desktop switcher for Codex ChatGPT and proxy modes.",
+  "description": "A desktop switcher for Codex ChatGPT and proxy modes.",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",

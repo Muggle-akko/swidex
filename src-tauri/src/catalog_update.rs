@@ -2,7 +2,7 @@ use super::{home_dir, write_atomic, BUNDLED_MODEL_CATALOG};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, process::Command, sync::Mutex};
+use std::{fs, path::Path, sync::Mutex};
 
 const MANIFEST: &str = include_str!("../model-data/manifest.json");
 const URL: &str =
@@ -34,7 +34,7 @@ pub(super) struct Status {
 }
 
 fn fetch(url: &str, limit: &str) -> Result<Vec<u8>, String> {
-    let output = Command::new("/usr/bin/curl")
+    let output = super::platform::curl()
         .args([
             "-q",
             "-fsS",
@@ -42,6 +42,8 @@ fn fetch(url: &str, limit: &str) -> Result<Vec<u8>, String> {
             "5",
             "--max-time",
             "15",
+            "--proto",
+            "=https",
             "--max-filesize",
             limit,
             url,

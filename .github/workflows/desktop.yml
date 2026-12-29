@@ -1,0 +1,96 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: [main, cross-platform-v0.1.5]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            name: macOS-arm64
+            bundles: dmg
+          - os: windows-2025
+            name: Windows-x64
+            bundles: nsis
+          - os: ubuntu-24.04
+            name: Linux-x64
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.name }}
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libsecret-tools gnome-keyring dbus-x11 libfuse2t64
+      - run: npm ci
+      - run: npm run build
+      - name: Windows credential helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/prepare-windows.ps1
+      - name: Rust tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Install isolated Codex CLI
+        shell: bash
+        run: npm install --prefix .smoke --no-audit --no-fund @openai/codex@0.180.0
+      - name: Linux native smoke test
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export XDG_DATA_HOME="$RUNNER_TEMP/swidex-test-data"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          mkdir -p "$XDG_DATA_HOME"
+          dbus-run-session -- bash -e -c '
+            printf "%s" swidex-ci-keyring | gnome-keyring-daemon --unlock --components=secrets
+            python3 scripts/test-native.py --codex .smoke/node_modules/@openai/codex/bin/codex.js --node "$(command -v node)"
+          '
+      - name: macOS native smoke test
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/swidex-test.keychain-db"
+          trap 'security delete-keychain "$keychain"' EXIT
+          security create-keychain -p swidex-ci-keychain "$keychain"
+          security unlock-keychain -p swidex-ci-keychain "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          python3 scripts/test-native.py --codex .smoke/node_modules/@openai/codex/bin/codex.js --node "$(command -v node)"
+      - name: Windows native smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/test-native.py --codex .smoke/node_modules/@openai/codex/bin/codex.js --node (Get-Command node).Source
+      - name: Build installers
+        run: npm run tauri -- build --bundles "${{ matrix.bundles }}"
+      - name: Verify macOS app signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Swidex.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Swidex-${{ matrix.name }}
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error

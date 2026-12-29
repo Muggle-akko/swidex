@@ -1,4 +1,7 @@
 mod catalog_update;
+#[cfg(target_os = "linux")]
+mod linux;
+mod platform;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,6 +24,7 @@ const BACKUP_ROOT: &str = "CodexBackups";
 const SETTINGS_FILE: &str = ".swidex/settings.json";
 const UNIFY_BACKUP_DIR: &str = "swidex-history-unify-v1";
 const UNIFY_RESTORE_BACKUP_DIR: &str = "swidex-history-unify-restore-v1";
+#[cfg(unix)]
 const KEYCHAIN_SERVICE: &str = "Swidex Proxy API Keys";
 
 const ENV_KEYS: [&str; 7] = [
@@ -176,7 +180,7 @@ fn set_history_unify(
     let mut results = Vec::new();
 
     ensure_codex_dir(&home)?;
-    let config_path = home.join(CONFIG_FILE);
+    let config_path = codex_path(&home, CONFIG_FILE);
     if config_path.exists() {
         if let Some(backup) = backup_file(&config_path, &stamp)? {
             commands.push(format!(
@@ -313,7 +317,7 @@ fn use_chatgpt() -> Result<OperationResult, String> {
     let home = home_dir()?;
     let stamp = timestamp();
 
-    let config_path = home.join(CONFIG_FILE);
+    let config_path = codex_path(&home, CONFIG_FILE);
     ensure_codex_dir(&home)?;
     if config_path.exists() {
         if let Some(backup) = backup_file(&config_path, &stamp)? {
@@ -355,7 +359,11 @@ fn use_chatgpt() -> Result<OperationResult, String> {
         results.push("config.toml: model_provider=openai，codex provider 已移除。".to_string());
     }
 
-    for shell_file in SHELL_FILES {
+    for shell_file in if cfg!(windows) {
+        &[][..]
+    } else {
+        &SHELL_FILES[..]
+    } {
         let path = home.join(shell_file);
         if !path.exists() {
             continue;
@@ -405,13 +413,13 @@ fn use_chatgpt() -> Result<OperationResult, String> {
     results.extend(launchctl_report.results);
     if launchctl_report.unset_count > 0 {
         actions.push(format!(
-            "已清理 {} 个 launchctl 环境变量。",
+            "已清理 {} 个 桌面会话环境变量。",
             launchctl_report.unset_count
         ));
     } else if !launchctl_report.supported {
-        actions.push("当前系统不支持 launchctl，已跳过 GUI 环境变量清理。".to_string());
+        actions.push("当前平台不管理桌面会话环境变量，已跳过 GUI 环境变量清理。".to_string());
     } else {
-        actions.push("未发现需要清理的 launchctl 环境变量。".to_string());
+        actions.push("未发现需要清理的 桌面会话环境变量。".to_string());
     }
 
     let report = build_doctor_report();
@@ -450,6 +458,7 @@ fn use_proxy_impl(
     if trimmed_key.is_empty() {
         return Err("API Key 不能为空。".to_string());
     }
+    let persist_key = persist_key && !cfg!(windows);
 
     let normalized_url = normalize_proxy_url(&url)?;
     let mut actions = Vec::new();
@@ -458,7 +467,7 @@ fn use_proxy_impl(
     let mut results = Vec::new();
     let home = home_dir()?;
     let stamp = timestamp();
-    let config_path = home.join(CONFIG_FILE);
+    let config_path = codex_path(&home, CONFIG_FILE);
     ensure_codex_dir(&home)?;
 
     if config_path.exists() {
@@ -505,7 +514,7 @@ fn use_proxy_impl(
     results.push(if persist_key {
         "env_key: CODEX_API_KEY".to_string()
     } else {
-        "认证：macOS Keychain".to_string()
+        "认证：系统凭据库".to_string()
     });
 
     if persist_key {
@@ -521,7 +530,11 @@ fn use_proxy_impl(
         results.push("OPENAI_API_KEY: 已设置（日志已隐藏明文）。".to_string());
         results.push("CODEX_API_KEY: 已设置（日志已隐藏明文）。".to_string());
 
-        let zshrc = home.join(".zshrc");
+        let zshrc = home.join(if cfg!(target_os = "linux") {
+            ".bashrc"
+        } else {
+            ".zshrc"
+        });
         if zshrc.exists() {
             if let Some(backup) = backup_file(&zshrc, &stamp)? {
                 commands.push(format!(
@@ -538,29 +551,29 @@ fn use_proxy_impl(
             display_path(&zshrc)
         ));
         actions.push(
-            "已按你的选择把 OPENAI_BASE_URL、OPENAI_API_KEY 和 CODEX_API_KEY 持久化到 ~/.zshrc。"
+            "已按你的选择把 OPENAI_BASE_URL、OPENAI_API_KEY 和 CODEX_API_KEY 持久化到 Shell 启动文件。"
                 .to_string(),
         );
-        results.push("OPENAI_BASE_URL: 已持久化到 ~/.zshrc。".to_string());
-        results.push("OPENAI_API_KEY: 已持久化到 ~/.zshrc（日志已隐藏明文）。".to_string());
-        results.push("CODEX_API_KEY: 已持久化到 ~/.zshrc（日志已隐藏明文）。".to_string());
+        results.push("OPENAI_BASE_URL: 已持久化到 Shell 启动文件。".to_string());
+        results.push("OPENAI_API_KEY: 已持久化到 Shell 启动文件（日志已隐藏明文）。".to_string());
+        results.push("CODEX_API_KEY: 已持久化到 Shell 启动文件（日志已隐藏明文）。".to_string());
 
         let launchctl_report = set_launchctl_proxy_envs(&normalized_url, trimmed_key);
         commands.extend(launchctl_report.commands);
         results.extend(launchctl_report.results);
         if launchctl_report.set_count > 0 {
             actions.push(format!(
-                "已同步 {} 个 launchctl 环境变量，重新打开 GUI 应用后会继承。",
+                "已同步 {} 个 桌面会话环境变量，重新打开 GUI 应用后会继承。",
                 launchctl_report.set_count
             ));
         } else if !launchctl_report.supported {
-            actions.push("当前系统不支持 launchctl，已跳过 GUI 环境变量同步。".to_string());
+            actions.push("当前平台不管理桌面会话环境变量，已跳过 GUI 环境变量同步。".to_string());
         } else {
-            actions.push("launchctl 环境变量同步未成功，请查看结果日志。".to_string());
+            actions.push("桌面会话环境变量同步未成功，请查看结果日志。".to_string());
         }
     } else {
-        actions.push("API Key 已保存在 macOS Keychain，Codex 将按需读取。".to_string());
-        results.push("API Key: macOS Keychain（未写入配置文件）。".to_string());
+        actions.push("API Key 已保存在系统凭据库，Codex 将按需读取。".to_string());
+        results.push("API Key: 系统凭据库（未写入配置文件）。".to_string());
     }
 
     let report = build_doctor_report();
@@ -571,7 +584,7 @@ fn use_proxy_impl(
         message: if persist_key {
             "关闭并重新打开终端或相关应用后，持久化的 API 环境变量才会被新进程继承。".to_string()
         } else {
-            "重新打开 Codex 后即可使用；首次读取钥匙串时可能需要授权。".to_string()
+            "重新打开 Codex 后即可使用；首次读取系统凭据库时可能需要授权。".to_string()
         },
         backups,
         actions,
@@ -612,7 +625,7 @@ fn backup_history() -> Result<OperationResult, String> {
     let mut actions = Vec::new();
     let mut commands = vec![format!("mkdir -p {}", display_path(&backup_dir))];
     let mut results = vec![format!("backup_dir: {}", display_path(&backup_dir))];
-    let sessions = home.join(SESSIONS_DIR);
+    let sessions = codex_path(&home, SESSIONS_DIR);
     if sessions.exists() {
         copy_dir_recursive(&sessions, &backup_dir.join("sessions")).map_err(to_string_err)?;
         commands.push(format!(
@@ -627,7 +640,7 @@ fn backup_history() -> Result<OperationResult, String> {
         results.push("sessions/: not found，skipped。".to_string());
     }
 
-    let history = home.join(HISTORY_FILE);
+    let history = codex_path(&home, HISTORY_FILE);
     if history.exists() {
         let bytes = fs::copy(&history, backup_dir.join("history.jsonl")).map_err(to_string_err)?;
         commands.push(format!(
@@ -663,7 +676,7 @@ fn backup_history() -> Result<OperationResult, String> {
 fn reset_auth() -> Result<OperationResult, String> {
     let home = home_dir()?;
     let stamp = timestamp();
-    let auth = home.join(AUTH_FILE);
+    let auth = codex_path(&home, AUTH_FILE);
     let mut backups = Vec::new();
     let mut actions = Vec::new();
     let mut commands = Vec::new();
@@ -744,7 +757,7 @@ fn build_doctor_report() -> DoctorReport {
         }
     };
 
-    let config_path = home.join(CONFIG_FILE);
+    let config_path = codex_path(&home, CONFIG_FILE);
     let config_text = fs::read_to_string(&config_path).unwrap_or_default();
     let doc = config_text.parse::<DocumentMut>().ok();
     let model_provider = doc
@@ -777,8 +790,9 @@ fn build_doctor_report() -> DoctorReport {
     let env = env_statuses();
     let shell_residues = shell_residues(&home);
     let launchctl = launchctl_statuses();
-    let codex_status = run_codex_status();
-    let codex_exists = command_exists("codex");
+    let codex = platform::codex_command();
+    let codex_exists = codex.is_some();
+    let codex_status = run_codex_status(codex, &home);
 
     let env_any = env.iter().any(|item| item.set);
     let shell_any = shell_residues.iter().any(|item| !item.matches.is_empty());
@@ -843,9 +857,20 @@ fn home_dir() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(path));
         }
     }
-    env::var("HOME")
-        .map(PathBuf::from)
-        .map_err(|_| "HOME 环境变量不存在。".to_string())
+    dirs::home_dir().ok_or_else(|| "无法定位用户目录。".to_string())
+}
+
+fn codex_path(home: &Path, relative: &str) -> PathBuf {
+    if env::var_os("CODEX_SWITCH_HOME")
+        .filter(|path| !path.is_empty())
+        .is_none()
+        && dirs::home_dir().as_deref() == Some(home)
+    {
+        if let Some(path) = env::var_os("CODEX_HOME").filter(|path| !path.is_empty()) {
+            return PathBuf::from(path).join(relative.strip_prefix(".codex/").unwrap_or(""));
+        }
+    }
+    home.join(relative)
 }
 
 fn timestamp() -> String {
@@ -853,7 +878,7 @@ fn timestamp() -> String {
 }
 
 fn ensure_codex_dir(home: &Path) -> Result<(), String> {
-    fs::create_dir_all(home.join(".codex")).map_err(to_string_err)
+    fs::create_dir_all(codex_path(home, ".codex")).map_err(to_string_err)
 }
 
 fn backup_file(path: &Path, stamp: &str) -> Result<Option<PathBuf>, String> {
@@ -884,7 +909,7 @@ fn write_config(path: &Path, doc: &DocumentMut) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(to_string_err)?;
     }
-    fs::write(path, doc.to_string()).map_err(to_string_err)
+    write_atomic(path, doc.to_string().as_bytes()).map(|_| ())
 }
 
 fn read_settings(home: &Path) -> SwidexSettings {
@@ -925,7 +950,7 @@ fn fetch_proxy_models(url: &str, key: &str) -> Result<Vec<String>, String> {
     let header = format!("Authorization: Bearer {}", key)
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let mut child = Command::new("/usr/bin/curl")
+    let mut child = platform::curl()
         .args([
             "-q",
             "--silent",
@@ -934,6 +959,8 @@ fn fetch_proxy_models(url: &str, key: &str) -> Result<Vec<String>, String> {
             "10",
             "--max-time",
             "30",
+            "--proto",
+            "=http,https",
             "--max-filesize",
             "8388608",
             "--config",
@@ -1046,7 +1073,7 @@ fn prepare_catalog(home: &Path, ids: &[String]) -> Result<ModelCatalog, String> 
     sources.push(serde_json::json!({"models": restricted}));
     for path in [
         home.join(MODEL_CATALOG_SUPPLEMENT),
-        home.join(".codex/models_cache.json"),
+        codex_path(home, ".codex/models_cache.json"),
     ] {
         if let Ok(bytes) = fs::read(path) {
             if let Ok(source) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -1158,19 +1185,10 @@ fn upsert_proxy_provider(
     provider.remove("auth");
     if let Some(profile_id) = profile_id {
         let account = keychain_account(profile_id)?;
-        let mut args = toml_edit::Array::new();
-        for arg in [
-            "find-generic-password",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            account.as_str(),
-            "-w",
-        ] {
-            args.push(arg);
-        }
+        let (command, arguments) = platform::credential_command(&account)?;
+        let args: toml_edit::Array = arguments.into_iter().collect();
         let mut auth = Table::new();
-        auth["command"] = value("/usr/bin/security");
+        auth["command"] = value(command);
         auth["args"] = value(args);
         auth["timeout_ms"] = value(60000);
         provider.insert("auth", Item::Table(auth));
@@ -1257,10 +1275,10 @@ fn build_history_unify_status(home: &Path, doc: Option<&DocumentMut>) -> History
                 )
         })
         .unwrap_or(false);
-    let session_files = list_jsonl_files(&home.join(SESSIONS_DIR)).len();
-    let archived_files = list_jsonl_files(&home.join(ARCHIVED_SESSIONS_DIR)).len();
+    let session_files = list_jsonl_files(&codex_path(home, SESSIONS_DIR)).len();
+    let archived_files = list_jsonl_files(&codex_path(home, ARCHIVED_SESSIONS_DIR)).len();
     let (openai_threads, codex_threads, other_threads, sqlite_status) =
-        sqlite_provider_counts(&home.join(STATE_FILE));
+        sqlite_provider_counts(&codex_path(home, STATE_FILE));
 
     HistoryUnifyStatus {
         enabled: settings.unified_session_history,
@@ -1322,95 +1340,110 @@ fn is_shell_residue_line(line: &str) -> bool {
 }
 
 fn unset_launchctl_envs() -> LaunchctlUnsetReport {
-    let mut commands = Vec::new();
-    let mut results = Vec::new();
-    if !cfg!(target_os = "macos") {
-        return LaunchctlUnsetReport {
-            commands,
-            results: LAUNCHCTL_KEYS
-                .iter()
-                .map(|key| format!("launchctl {}: skipped (not macOS)", key))
-                .collect(),
-            unset_count: 0,
-            supported: false,
-        };
+    #[cfg(target_os = "linux")]
+    {
+        return linux::unset_envs();
     }
-    let mut count = 0usize;
-    for key in LAUNCHCTL_KEYS {
-        commands.push(format!("launchctl getenv {}", key));
-        match Command::new("launchctl").args(["getenv", key]).output() {
-            Ok(output) => {
-                let is_set = output.status.success()
-                    && !String::from_utf8_lossy(&output.stdout).trim().is_empty();
-                if is_set {
-                    commands.push(format!("launchctl unsetenv {}", key));
-                    match Command::new("launchctl").args(["unsetenv", key]).status() {
-                        Ok(status) if status.success() => {
-                            count += 1;
-                            results.push(format!("launchctl {}: unset", key));
-                        }
-                        Ok(status) => {
-                            results.push(format!("launchctl {}: unset failed ({})", key, status))
-                        }
-                        Err(err) => {
-                            results.push(format!("launchctl {}: unset failed ({})", key, err))
-                        }
-                    }
-                } else {
-                    results.push(format!("launchctl {}: not set", key));
-                }
-            }
-            Err(err) => results.push(format!("launchctl {}: check failed ({})", key, err)),
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut commands = Vec::new();
+        let mut results = Vec::new();
+        if !cfg!(target_os = "macos") {
+            return LaunchctlUnsetReport {
+                commands,
+                results: LAUNCHCTL_KEYS
+                    .iter()
+                    .map(|key| format!("launchctl {}: skipped (not macOS)", key))
+                    .collect(),
+                unset_count: 0,
+                supported: false,
+            };
         }
-    }
-    LaunchctlUnsetReport {
-        commands,
-        results,
-        unset_count: count,
-        supported: true,
+        let mut count = 0usize;
+        for key in LAUNCHCTL_KEYS {
+            commands.push(format!("launchctl getenv {}", key));
+            match Command::new("launchctl").args(["getenv", key]).output() {
+                Ok(output) => {
+                    let is_set = output.status.success()
+                        && !String::from_utf8_lossy(&output.stdout).trim().is_empty();
+                    if is_set {
+                        commands.push(format!("launchctl unsetenv {}", key));
+                        match Command::new("launchctl").args(["unsetenv", key]).status() {
+                            Ok(status) if status.success() => {
+                                count += 1;
+                                results.push(format!("launchctl {}: unset", key));
+                            }
+                            Ok(status) => results
+                                .push(format!("launchctl {}: unset failed ({})", key, status)),
+                            Err(err) => {
+                                results.push(format!("launchctl {}: unset failed ({})", key, err))
+                            }
+                        }
+                    } else {
+                        results.push(format!("launchctl {}: not set", key));
+                    }
+                }
+                Err(err) => results.push(format!("launchctl {}: check failed ({})", key, err)),
+            }
+        }
+        LaunchctlUnsetReport {
+            commands,
+            results,
+            unset_count: count,
+            supported: true,
+        }
     }
 }
 
 fn set_launchctl_proxy_envs(base_url: &str, key: &str) -> LaunchctlSetReport {
-    let mut commands = Vec::new();
-    let mut results = Vec::new();
-    if !cfg!(target_os = "macos") {
-        return LaunchctlSetReport {
-            commands,
-            results: PROXY_ENV_KEYS
-                .iter()
-                .map(|env_key| format!("launchctl {}: skipped (not macOS)", env_key))
-                .collect(),
-            set_count: 0,
-            supported: false,
-        };
+    #[cfg(target_os = "linux")]
+    {
+        return linux::set_envs(base_url, key);
     }
-
-    let mut count = 0usize;
-    for (env_key, value) in proxy_env_pairs(base_url, key) {
-        commands.push(format!(
-            "launchctl setenv {} {}",
-            env_key,
-            redacted_env_value(env_key, value)
-        ));
-        match Command::new("launchctl")
-            .args(["setenv", env_key, value])
-            .status()
-        {
-            Ok(status) if status.success() => {
-                count += 1;
-                results.push(format!("launchctl {}: set", env_key));
-            }
-            Ok(status) => results.push(format!("launchctl {}: set failed ({})", env_key, status)),
-            Err(err) => results.push(format!("launchctl {}: set failed ({})", env_key, err)),
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut commands = Vec::new();
+        let mut results = Vec::new();
+        if !cfg!(target_os = "macos") {
+            return LaunchctlSetReport {
+                commands,
+                results: PROXY_ENV_KEYS
+                    .iter()
+                    .map(|env_key| format!("launchctl {}: skipped (not macOS)", env_key))
+                    .collect(),
+                set_count: 0,
+                supported: false,
+            };
         }
-    }
 
-    LaunchctlSetReport {
-        commands,
-        results,
-        set_count: count,
-        supported: true,
+        let mut count = 0usize;
+        for (env_key, value) in proxy_env_pairs(base_url, key) {
+            commands.push(format!(
+                "launchctl setenv {} {}",
+                env_key,
+                redacted_env_value(env_key, value)
+            ));
+            match Command::new("launchctl")
+                .args(["setenv", env_key, value])
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    count += 1;
+                    results.push(format!("launchctl {}: set", env_key));
+                }
+                Ok(status) => {
+                    results.push(format!("launchctl {}: set failed ({})", env_key, status))
+                }
+                Err(err) => results.push(format!("launchctl {}: set failed ({})", env_key, err)),
+            }
+        }
+
+        LaunchctlSetReport {
+            commands,
+            results,
+            set_count: count,
+            supported: true,
+        }
     }
 }
 
@@ -1436,77 +1469,102 @@ fn set_runtime_proxy_envs(base_url: &str, key: &str) {
 }
 
 fn write_keychain_secret(profile_id: &str, key: &str) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("API Key 加密保存目前仅支持 macOS Keychain。".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        return linux::store_secret(&keychain_account(profile_id)?, key);
     }
-    let account = keychain_account(profile_id)?;
-    let status = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-a",
-            account.as_str(),
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-            key,
-            "-U",
-        ])
-        .status()
-        .map_err(|err| format!("无法写入 macOS Keychain：{}", err))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("macOS Keychain 写入失败：{}", status))
+    #[cfg(windows)]
+    {
+        return swidex_credential::store(&keychain_account(profile_id)?, key)
+            .map_err(to_string_err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = keychain_account(profile_id)?;
+        let status = Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-a",
+                account.as_str(),
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-w",
+                key,
+                "-U",
+            ])
+            .status()
+            .map_err(|err| format!("无法写入 macOS Keychain：{}", err))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("macOS Keychain 写入失败：{}", status))
+        }
     }
 }
 
 fn read_keychain_secret(profile_id: &str) -> Result<Option<String>, String> {
-    if !cfg!(target_os = "macos") {
-        return Err("API Key 加密读取目前仅支持 macOS Keychain。".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        return linux::read_secret(&keychain_account(profile_id)?);
     }
-    let account = keychain_account(profile_id)?;
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-a",
-            account.as_str(),
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .map_err(|err| format!("无法读取 macOS Keychain：{}", err))?;
-    if output.status.success() {
-        let secret = String::from_utf8_lossy(&output.stdout)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        Ok(Some(secret))
-    } else if keychain_item_not_found(&output) {
-        Ok(None)
-    } else {
-        Err(format_security_error("读取", &output))
+    #[cfg(windows)]
+    {
+        return swidex_credential::read(&keychain_account(profile_id)?).map_err(to_string_err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = keychain_account(profile_id)?;
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-a",
+                account.as_str(),
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-w",
+            ])
+            .output()
+            .map_err(|err| format!("无法读取 macOS Keychain：{}", err))?;
+        if output.status.success() {
+            let secret = String::from_utf8_lossy(&output.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            Ok(Some(secret))
+        } else if keychain_item_not_found(&output) {
+            Ok(None)
+        } else {
+            Err(format_security_error("读取", &output))
+        }
     }
 }
 
 fn delete_keychain_secret(profile_id: &str) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("API Key 加密删除目前仅支持 macOS Keychain。".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        return linux::delete_secret(&keychain_account(profile_id)?);
     }
-    let account = keychain_account(profile_id)?;
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "delete-generic-password",
-            "-a",
-            account.as_str(),
-            "-s",
-            KEYCHAIN_SERVICE,
-        ])
-        .output()
-        .map_err(|err| format!("无法删除 macOS Keychain 项：{}", err))?;
-    if output.status.success() || keychain_item_not_found(&output) {
-        Ok(())
-    } else {
-        Err(format_security_error("删除", &output))
+    #[cfg(windows)]
+    {
+        return swidex_credential::delete(&keychain_account(profile_id)?).map_err(to_string_err);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let account = keychain_account(profile_id)?;
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-a",
+                account.as_str(),
+                "-s",
+                KEYCHAIN_SERVICE,
+            ])
+            .output()
+            .map_err(|err| format!("无法删除 macOS Keychain 项：{}", err))?;
+        if output.status.success() || keychain_item_not_found(&output) {
+            Ok(())
+        } else {
+            Err(format_security_error("删除", &output))
+        }
     }
 }
 
@@ -1518,6 +1576,7 @@ fn keychain_account(profile_id: &str) -> Result<String, String> {
     Ok(format!("swidex-provider-{}", trimmed))
 }
 
+#[cfg(target_os = "macos")]
 fn keychain_item_not_found(output: &std::process::Output) -> bool {
     output.status.code() == Some(44)
         || String::from_utf8_lossy(&output.stderr)
@@ -1525,6 +1584,7 @@ fn keychain_item_not_found(output: &std::process::Output) -> bool {
             .contains("could not be found")
 }
 
+#[cfg(target_os = "macos")]
 fn format_security_error(action: &str, output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1558,7 +1618,11 @@ fn persist_proxy_env(path: &Path, base_url: &str, key: &str) -> Result<(), Strin
     } else {
         format!("{}\n{}\n", cleaned, proxy_exports)
     };
-    fs::write(path, next).map_err(to_string_err)
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少 Shell 文件目录")?)
+        .map_err(to_string_err)?;
+    tmp.write_all(next.as_bytes()).map_err(to_string_err)?;
+    tmp.persist(path).map_err(to_string_err)?;
+    Ok(())
 }
 
 fn proxy_env_pairs<'a>(base_url: &'a str, key: &'a str) -> [(&'static str, &'a str); 3] {
@@ -1677,11 +1741,11 @@ fn migrate_official_history(
     let mut commands = vec![format!("mkdir -p {}", display_path(&backup_dir))];
     let files = rewrite_history_files(home, "openai", "codex")?;
     commands.push("rewrite session_meta model_provider: openai -> codex".to_string());
-    let sqlite_rows = update_state_provider(&home.join(STATE_FILE), "openai", "codex")?;
+    let sqlite_rows = update_state_provider(&codex_path(home, STATE_FILE), "openai", "codex")?;
     if sqlite_rows.is_some() {
         commands.push(format!(
             "sqlite update {}",
-            display_path(&home.join(STATE_FILE))
+            display_path(&codex_path(home, STATE_FILE))
         ));
     }
     Ok((
@@ -1723,7 +1787,7 @@ fn restore_official_history(
             continue;
         }
         if let Some(rows) =
-            restore_state_provider_from_backup(&home.join(STATE_FILE), &backup_state)?
+            restore_state_provider_from_backup(&codex_path(home, STATE_FILE), &backup_state)?
         {
             sqlite_seen = true;
             total_rows += rows;
@@ -1732,7 +1796,7 @@ fn restore_official_history(
     if sqlite_seen {
         commands.push(format!(
             "sqlite restore {}",
-            display_path(&home.join(STATE_FILE))
+            display_path(&codex_path(home, STATE_FILE))
         ));
     }
 
@@ -1760,14 +1824,14 @@ fn create_history_backup(
         ARCHIVED_SESSIONS_DIR,
         &backup_dir.join("archived_sessions"),
     )?;
-    let state = home.join(STATE_FILE);
+    let state = codex_path(home, STATE_FILE);
     if state.exists() {
         fs::copy(&state, backup_dir.join("state_5.sqlite")).map_err(to_string_err)?;
     }
     let meta = HistoryBackupMeta {
         kind: kind.to_string(),
         created_at: stamp.to_string(),
-        codex_home: display_path(&home.join(".codex")),
+        codex_home: display_path(&codex_path(home, ".codex")),
     };
     let meta_text = serde_json::to_string_pretty(&meta).map_err(to_string_err)?;
     fs::write(backup_dir.join("meta.json"), format!("{}\n", meta_text)).map_err(to_string_err)?;
@@ -1799,7 +1863,10 @@ fn migration_backup_dirs(home: &Path) -> Vec<PathBuf> {
 
 fn rewrite_history_files(home: &Path, from: &str, to: &str) -> Result<usize, String> {
     let mut changed = 0usize;
-    for root in [home.join(SESSIONS_DIR), home.join(ARCHIVED_SESSIONS_DIR)] {
+    for root in [
+        codex_path(home, SESSIONS_DIR),
+        codex_path(home, ARCHIVED_SESSIONS_DIR),
+    ] {
         for file in list_jsonl_files(&root) {
             if rewrite_session_meta_provider(&file, from, to)? {
                 changed += 1;
@@ -1812,8 +1879,8 @@ fn rewrite_history_files(home: &Path, from: &str, to: &str) -> Result<usize, Str
 fn restore_history_files_from_backup(home: &Path, backup_dir: &Path) -> Result<usize, String> {
     let mut changed = 0usize;
     for (backup_name, active_root) in [
-        ("sessions", home.join(SESSIONS_DIR)),
-        ("archived_sessions", home.join(ARCHIVED_SESSIONS_DIR)),
+        ("sessions", codex_path(home, SESSIONS_DIR)),
+        ("archived_sessions", codex_path(home, ARCHIVED_SESSIONS_DIR)),
     ] {
         let backup_root = backup_dir.join(backup_name);
         for backup_file in list_jsonl_files(&backup_root) {
@@ -1888,38 +1955,34 @@ fn session_meta_provider(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<bool, String> {
-    let tmp = path.with_extension("jsonl.swidex-tmp");
-    fs::write(&tmp, bytes).map_err(to_string_err)?;
-    fs::rename(&tmp, path).map_err(to_string_err)?;
+    let parent = path.parent().ok_or("无法定位文件所在目录")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(to_string_err)?;
+    if let Ok(metadata) = fs::metadata(path) {
+        tmp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(to_string_err)?;
+    }
+    tmp.write_all(bytes).map_err(to_string_err)?;
+    tmp.persist(path).map_err(to_string_err)?;
     Ok(true)
 }
 
 fn sqlite_provider_counts(path: &Path) -> (Option<i64>, Option<i64>, Option<i64>, String) {
-    if !path.exists() {
-        return (None, None, None, "state_5.sqlite not found".to_string());
-    }
-    let sql = "SELECT provider || char(9) || COUNT(*) FROM (SELECT COALESCE(model_provider,'<empty>') AS provider FROM threads) GROUP BY provider;";
-    match run_sqlite(path, sql) {
-        Ok(output) => {
-            let mut openai = 0i64;
-            let mut codex = 0i64;
-            let mut other = 0i64;
-            for line in output.lines() {
-                let mut parts = line.split('\t');
-                let provider = parts.next().unwrap_or_default();
-                let count = parts
-                    .next()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(0);
-                match provider {
-                    "openai" => openai += count,
-                    "codex" => codex += count,
-                    _ => other += count,
-                }
-            }
-            (Some(openai), Some(codex), Some(other), "ok".to_string())
-        }
-        Err(err) => (None, None, None, err),
+    let counts = (|| -> rusqlite::Result<(i64, i64, i64)> {
+        use rusqlite::{Connection, OpenFlags};
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.query_row(
+            "SELECT COUNT(CASE WHEN model_provider='openai' THEN 1 END),
+                    COUNT(CASE WHEN model_provider='codex' THEN 1 END),
+                    COUNT(CASE WHEN COALESCE(model_provider,'') NOT IN ('openai','codex') THEN 1 END)
+             FROM threads",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    })();
+    match counts {
+        Ok((openai, codex, other)) => (Some(openai), Some(codex), Some(other), "ok".into()),
+        Err(error) => (None, None, None, error.to_string()),
     }
 }
 
@@ -1927,53 +1990,29 @@ fn update_state_provider(path: &Path, from: &str, to: &str) -> Result<Option<i64
     if !path.exists() {
         return Ok(None);
     }
-    let sql = format!(
-        "BEGIN; UPDATE threads SET model_provider={} WHERE model_provider={}; SELECT changes(); COMMIT;",
-        sql_quote(to),
-        sql_quote(from)
-    );
-    run_sqlite(path, &sql)
-        .map(|output| last_sqlite_number(&output))
-        .map(Some)
+    let db = rusqlite::Connection::open(path).map_err(to_string_err)?;
+    db.execute(
+        "UPDATE threads SET model_provider=?2 WHERE model_provider=?1",
+        [from, to],
+    )
+    .map(|rows| Some(rows as i64))
+    .map_err(to_string_err)
 }
 
 fn restore_state_provider_from_backup(active: &Path, backup: &Path) -> Result<Option<i64>, String> {
     if !active.exists() || !backup.exists() {
         return Ok(None);
     }
-    let sql = format!(
-        "ATTACH DATABASE {} AS backup; BEGIN; UPDATE threads SET model_provider='openai' WHERE model_provider='codex' AND id IN (SELECT id FROM backup.threads WHERE model_provider='openai'); SELECT changes(); COMMIT; DETACH DATABASE backup;",
-        sql_quote(&display_path(backup))
-    );
-    run_sqlite(active, &sql)
-        .map(|output| last_sqlite_number(&output))
-        .map(Some)
-}
-
-fn run_sqlite(path: &Path, sql: &str) -> Result<String, String> {
-    let output = Command::new("sqlite3")
-        .arg(path)
-        .arg(sql)
-        .output()
-        .map_err(|err| format!("无法运行 sqlite3：{}", err))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("sqlite3 失败：{}", stderr.trim()))
-    }
-}
-
-fn sql_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn last_sqlite_number(output: &str) -> i64 {
-    output
-        .lines()
-        .rev()
-        .find_map(|line| line.trim().parse::<i64>().ok())
-        .unwrap_or(0)
+    let db = rusqlite::Connection::open(active).map_err(to_string_err)?;
+    db.execute("ATTACH DATABASE ?1 AS backup", [display_path(backup)])
+        .map_err(to_string_err)?;
+    db.execute(
+        "UPDATE threads SET model_provider='openai' WHERE model_provider='codex'
+         AND id IN (SELECT id FROM backup.threads WHERE model_provider='openai')",
+        [],
+    )
+    .map(|rows| Some(rows as i64))
+    .map_err(to_string_err)
 }
 
 fn format_optional_count(count: Option<i64>) -> String {
@@ -1993,6 +2032,9 @@ fn env_statuses() -> Vec<EnvStatus> {
 }
 
 fn shell_residues(home: &Path) -> Vec<ShellResidue> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
     SHELL_FILES
         .iter()
         .map(|file| {
@@ -2033,23 +2075,35 @@ fn launchctl_statuses() -> Vec<LaunchctlStatus> {
 }
 
 fn launchctl_getenv_is_set(key: &str) -> bool {
-    if !cfg!(target_os = "macos") {
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        return linux::env_is_set(key);
     }
-    Command::new("launchctl")
-        .args(["getenv", key])
-        .output()
-        .map(|output| {
-            output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
-        })
-        .unwrap_or(false)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !cfg!(target_os = "macos") {
+            return false;
+        }
+        Command::new("launchctl")
+            .args(["getenv", key])
+            .output()
+            .map(|output| {
+                output.status.success()
+                    && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            })
+            .unwrap_or(false)
+    }
 }
 
-fn run_codex_status() -> String {
-    if !command_exists("codex") {
+fn run_codex_status(command: Option<PathBuf>, home: &Path) -> String {
+    let Some(command) = command else {
         return "未找到 codex 命令".to_string();
-    }
-    match Command::new("codex").args(["login", "status"]).output() {
+    };
+    match Command::new(command)
+        .env("CODEX_HOME", codex_path(home, ".codex"))
+        .args(["login", "status"])
+        .output()
+    {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2062,21 +2116,6 @@ fn run_codex_status() -> String {
         }
         Err(err) => format!("无法运行 codex login status：{}", err),
     }
-}
-
-fn command_exists(command: &str) -> bool {
-    env::var_os("PATH")
-        .and_then(|paths| {
-            env::split_paths(&paths).find_map(|path| {
-                let candidate = path.join(command);
-                if candidate.exists() {
-                    Some(())
-                } else {
-                    None
-                }
-            })
-        })
-        .is_some()
 }
 
 fn suspicious_hits(text: &str) -> Vec<String> {
@@ -2165,7 +2204,9 @@ mod tests {
                 }
                 let request = String::from_utf8(request).unwrap();
                 assert!(request.starts_with("GET /v1/models "));
-                assert!(request.contains("Authorization: Bearer test-secret"));
+                assert!(request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer test-secret"));
                 let body = r#"{"data":[{"id":"gpt-6.2-sol"},{"id":"gpt-6.2-astra"}]}"#;
                 write!(
                     stream,
@@ -2228,9 +2269,9 @@ mod tests {
         assert!(catalog.unmatched_ids.is_empty());
         assert_eq!(catalog.models[1]["context_window"], 42);
 
-        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(codex_path(home, ".codex")).unwrap();
         fs::write(
-            home.join(".codex/models_cache.json"),
+            codex_path(home, ".codex/models_cache.json"),
             r#"{"models":[{"slug":"new-model","visibility":"list","context_window":123}]}"#,
         )
         .unwrap();
@@ -2265,9 +2306,9 @@ mod tests {
     fn catalog_round_trip_preserves_user_config_and_repeated_switches() {
         let dir = tempdir().unwrap();
         let home = dir.path();
-        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(codex_path(home, ".codex")).unwrap();
         fs::write(
-            home.join(".codex/models_cache.json"),
+            codex_path(home, ".codex/models_cache.json"),
             r#"{"models":[{"slug":"new-model","visibility":"list","context_window":42}]}"#,
         )
         .unwrap();
@@ -2322,8 +2363,76 @@ mod tests {
         assert_eq!(doc["model"].as_str(), Some("gpt-5.5"));
         restore_model_catalog(home, &mut doc).unwrap();
         assert!(doc.get("model").is_none());
-        assert!(!home.join(AUTH_FILE).exists());
-        assert!(!home.join(".codex/models_cache.json").exists());
+        assert!(!codex_path(home, AUTH_FILE).exists());
+        assert!(!codex_path(home, ".codex/models_cache.json").exists());
+    }
+
+    #[test]
+    #[ignore = "requires a disposable OS credential store and the mock relay"]
+    fn native_relay_fixture() {
+        let root = PathBuf::from(env::var_os("SWIDEX_SMOKE_DIR").expect("smoke directory"));
+        assert!(root.join(".swidex-ci-fixture").is_file());
+        assert_eq!(home_dir().unwrap(), root);
+        let profile = format!("native-ci-{}", root.file_name().unwrap().to_string_lossy());
+        let config = root.join(CONFIG_FILE);
+        if env::var("SWIDEX_SMOKE_MODE").as_deref() == Ok("cleanup") {
+            delete_keychain_secret(&profile).unwrap();
+            if config.exists() {
+                let mut doc = read_config_or_default(&config).unwrap();
+                restore_model_catalog(&root, &mut doc).unwrap();
+                remove_proxy_state(&mut doc);
+                set_model_provider(&mut doc, "openai");
+                write_config(&config, &doc).unwrap();
+                assert_eq!(doc.get("model").and_then(Item::as_str), None);
+                assert!(doc.get("model_catalog_json").is_none());
+            }
+            return;
+        }
+        let url = env::var("SWIDEX_MOCK_RELAY").unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        assert!(!config.exists());
+        let key = "swidex-fake-key-not-a-secret";
+        let result = use_proxy_impl(url, key.into(), false, profile.clone()).unwrap();
+        assert!(result.ok);
+        assert_eq!(
+            read_keychain_secret(&profile).unwrap().as_deref(),
+            Some(key)
+        );
+        let doc = read_config_or_default(&config).unwrap();
+        assert!(doc.get("model").and_then(Item::as_str).is_some());
+        assert!(!doc.to_string().contains(key));
+        assert!(!root.join(AUTH_FILE).exists());
+    }
+
+    #[test]
+    fn bundled_sqlite_migrates_and_restores_only_original_official_threads() {
+        let temp = tempdir().unwrap();
+        let active = temp.path().join("state.sqlite");
+        let backup = temp.path().join("backup.sqlite");
+        let db = rusqlite::Connection::open(&active).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id INTEGER PRIMARY KEY, model_provider TEXT);
+                          INSERT INTO threads VALUES (1,'openai'),(2,'codex'),(3,NULL);",
+        )
+        .unwrap();
+        drop(db);
+        fs::copy(&active, &backup).unwrap();
+        assert_eq!(
+            update_state_provider(&active, "openai", "codex").unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            sqlite_provider_counts(&active),
+            (Some(0), Some(2), Some(1), "ok".into())
+        );
+        assert_eq!(
+            restore_state_provider_from_backup(&active, &backup).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            sqlite_provider_counts(&active),
+            (Some(1), Some(1), Some(1), "ok".into())
+        );
     }
 
     #[test]
@@ -2337,18 +2446,19 @@ mod tests {
         let provider = &doc["model_providers"]["codex"];
         assert_eq!(provider["requires_openai_auth"].as_bool(), Some(false));
         assert!(provider.get("env_key").is_none());
-        assert_eq!(
-            provider["auth"]["command"].as_str(),
-            Some("/usr/bin/security")
-        );
+        let (command, expected_args) =
+            platform::credential_command("swidex-provider-profile-1").unwrap();
+        assert_eq!(provider["auth"]["command"].as_str(), Some(command.as_str()));
         let args = provider["auth"]["args"].as_array().unwrap();
         assert_eq!(
-            args.get(4).unwrap().as_str(),
-            Some("swidex-provider-profile-1")
+            args.iter()
+                .filter_map(|arg| arg.as_str())
+                .collect::<Vec<_>>(),
+            expected_args
         );
         assert!(is_proxy_history_provider(Some(provider)));
-        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
-        assert!(!home.join(AUTH_FILE).exists());
+        write_config(&codex_path(home, CONFIG_FILE), &doc).unwrap();
+        assert!(!codex_path(home, AUTH_FILE).exists());
         upsert_official_history_provider(&mut doc);
         assert!(doc["model_providers"]["codex"].get("auth").is_none());
         assert!(is_official_history_provider(Some(
@@ -2368,13 +2478,13 @@ mod tests {
         let home = dir.path();
         ensure_codex_dir(home).unwrap();
         let original = b"{\"tokens\":{\"access_token\":\"example\"}}";
-        fs::write(home.join(AUTH_FILE), original).unwrap();
+        fs::write(codex_path(home, AUTH_FILE), original).unwrap();
         let mut doc = DocumentMut::new();
         upsert_proxy_provider(&mut doc, "https://relay.example/v1", Some("profile-1")).unwrap();
-        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
+        write_config(&codex_path(home, CONFIG_FILE), &doc).unwrap();
         remove_proxy_state(&mut doc);
-        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
-        assert_eq!(fs::read(home.join(AUTH_FILE)).unwrap(), original);
+        write_config(&codex_path(home, CONFIG_FILE), &doc).unwrap();
+        assert_eq!(fs::read(codex_path(home, AUTH_FILE)).unwrap(), original);
     }
 
     #[test]

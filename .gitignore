@@ -3,3 +3,5 @@ dist/
 src-tauri/target/
 *.log
 .DS_Store
+src-tauri/binaries/
+src-tauri/credential-helper/target/

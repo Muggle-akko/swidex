@@ -95,8 +95,9 @@ type OperationLogEntry = {
 const STORAGE_KEY = "swidex.providers.v1";
 const LEGACY_STORAGE_KEY = "codex-switch.providers.v1";
 const OFFICIAL_URL = "https://chatgpt.com/codex";
-const unsetSnippet =
-  "unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL OPENAI_API_BASE BASE_URL API_BASE_URL CODEX_ACCESS_TOKEN";
+const isWindows = /Windows/i.test(navigator.userAgent);
+const legacyEnvironmentHelp =
+  "兼容旧版 Codex。API Key 会额外以明文保存到 Shell 启动文件，并尝试同步到桌面会话。";
 
 const emptyDraft: EditableProvider = {
   id: "",
@@ -310,7 +311,7 @@ function App() {
       const next = await invoke<OperationResult>("use_proxy", {
         url: profile.url,
         key,
-        persistKey,
+        persistKey: persistKey && !isWindows,
         profileId
       });
       setResult(next);
@@ -364,7 +365,7 @@ function App() {
         url: nextDraft.url.trim(),
         hasKey: Boolean(trimmedKey),
         key: isTauriRuntime() ? undefined : trimmedKey,
-        persistKey: nextDraft.persistKey
+        persistKey: nextDraft.persistKey && !isWindows
       };
       setProfiles((current) => [...current.filter((item) => item.id !== id), nextProfile]);
       setScreen("list");
@@ -406,7 +407,7 @@ function App() {
     setError(null);
     setProxyPrompt(provider);
     setProxyKey(key);
-    setProxyPersistKey(provider.persistKey ?? false);
+    setProxyPersistKey(!isWindows && Boolean(provider.persistKey));
     setShowProxyKey(false);
   }
 
@@ -416,7 +417,7 @@ function App() {
     try {
       const secret = await getProviderSecret(provider.id);
       if (secret) return secret;
-      setError("未在 macOS 钥匙串找到这个中转站的 Key，请编辑后重新保存。");
+      setError("未在系统凭据库找到这个中转站的 Key，请编辑后重新保存。");
       return "";
     } catch (err) {
       setError(String(err));
@@ -450,7 +451,7 @@ function App() {
           </button>
           <div>
             <h1>中转站配置</h1>
-            <p>密钥保存在 macOS 钥匙串。更改当前站点地址会另存为新站点。</p>
+            <p>密钥保存在系统凭据库。更改当前站点地址会另存为新站点。</p>
           </div>
         </header>
 
@@ -496,15 +497,15 @@ function App() {
             />
           </label>
 
-          <label className="checkline">
+          {!isWindows && <label className="checkline">
             <input
               type="checkbox"
               checked={draft.persistKey}
               onChange={(event) => setDraft({ ...draft, persistKey: event.target.checked })}
             />
-            <span>持久化到 shell/launchctl</span>
-            <HelpTip text="把 API 地址和 Key 写进 ~/.zshrc，并同步给 launchctl。这样新打开的终端或从 Dock 启动的 Codex 也能读到；软件内保存的 Key 另存在 macOS 钥匙串里。" />
-          </label>
+            <span>为旧版 Codex 持久化环境变量</span>
+            <HelpTip text={legacyEnvironmentHelp} />
+          </label>}
         </form>
 
         {error && <InlineMessage tone="bad" text={error} />}
@@ -675,7 +676,9 @@ function App() {
       {confirmChatgpt && (
         <ConfirmDialog
           title="切换到 ChatGPT 官方账号"
-          body={`会把 Codex 配置切回官方账号模式，并清理中转站 provider、shell 启动文件和 launchctl 环境变量。不会删除 auth.json，也不会让你退出登录。当前终端若仍有残留，可执行：${unsetSnippet}`}
+          body={isWindows
+            ? "恢复官方账号配置并移除中转站设置。已保存的登录和站点密钥会保留。"
+            : "恢复官方账号配置，并清理 Shell 与桌面会话中的 API 环境变量。已保存的登录和站点密钥会保留。"}
           confirmText="启用官方"
           loading={task === "chatgpt"}
           onCancel={() => setConfirmChatgpt(false)}
@@ -842,8 +845,8 @@ function DoctorLines({ report, riskCount }: { report: DoctorReport | null; riskC
       <InfoLine label="base_url" value={report?.baseUrl ? compactUrl(report.baseUrl) : "无"} hot={Boolean(report?.baseUrl)} />
       <InfoLine label="env_key" value={report?.envKey ?? "无"} hot={Boolean(report?.envKey)} />
       <InfoLine label="进程环境变量" value={`${envCount} set`} hot={envCount > 0} />
-      <InfoLine label="launchctl" value={`${launchCount} set`} hot={launchCount > 0} />
-      <InfoLine label="shell 残留" value={`${shellCount} 行`} hot={shellCount > 0} />
+      {!isWindows && <InfoLine label="桌面会话环境" value={`${launchCount} set`} hot={launchCount > 0} />}
+      {!isWindows && <InfoLine label="Shell 残留" value={`${shellCount} 行`} hot={shellCount > 0} />}
       <pre>{report?.codexStatus ?? "codex login status 读取中..."}</pre>
     </div>
   );
@@ -980,7 +983,7 @@ function ProxyConfirmDialog({
         <h2>启用中转站</h2>
         <p>
           后续 Codex 请求将发送到 {provider.url}。无需登录 ChatGPT。
-          {persistKey ? "将使用 CODEX_API_KEY，并把密钥写入 shell 和 launchctl。" : "Codex 将从 macOS 钥匙串读取密钥。若曾开启持久化，已有环境变量会保留。"}
+          {persistKey ? "将使用 CODEX_API_KEY，并把密钥写入 Shell 启动文件。" : "Codex 将从系统凭据库读取密钥。"}
         </p>
         <label className="dialog-field">
           <span>API Key</span>
@@ -992,15 +995,15 @@ function ProxyConfirmDialog({
             onToggleVisible={onToggleVisible}
           />
         </label>
-        <label className="checkline dialog-checkline">
+        {!isWindows && <label className="checkline dialog-checkline">
           <input
             type="checkbox"
             checked={persistKey}
             onChange={(event) => onPersistKeyChange(event.target.checked)}
           />
-          <span>持久化到 shell/launchctl</span>
-          <HelpTip text="把 API 地址和 Key 写进 ~/.zshrc，并同步给 launchctl。这样新打开的终端或从 Dock 启动的 Codex 也能读到；软件内保存的 Key 另存在 macOS 钥匙串里。" />
-        </label>
+          <span>为旧版 Codex 持久化环境变量</span>
+          <HelpTip text={legacyEnvironmentHelp} />
+        </label>}
         {error && <p className="relay-error" role="alert">{error}</p>}
         <div>
           <button className="plain-button" disabled={loading} onClick={onCancel}>取消</button>
