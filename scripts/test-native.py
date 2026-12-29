@@ -96,12 +96,14 @@ timeout_ms = 60000
                    'PATH': os.environ.get('PATH', os.defpath), 'NO_PROXY': '127.0.0.1,localhost',
                    'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1',
                    'ALL_PROXY': 'http://127.0.0.1:1', 'RUST_LOG': 'error'}
-            # Windows requires SYSTEMROOT for process creation and DLL loading.
-            if os.name == 'nt' and 'SYSTEMROOT' in os.environ:
-                env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+            # Windows process startup and platform APIs require these system paths.
+            if os.name == 'nt':
+                for name in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'):
+                    if name in os.environ:
+                        env[name] = os.environ[name]
             # These identify the CI toolchain and, on Linux, the private test bus.
             # The caller must provide isolated CI-owned directories and session.
-            for name in ('CARGO_HOME', 'RUSTUP_HOME', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'):
+            for name in ('DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_DATA_HOME'):
                 if name in os.environ:
                     env[name] = os.environ[name]
             env['APPDATA'] = str(home / 'AppData' / 'Roaming')
@@ -109,25 +111,36 @@ timeout_ms = 60000
             env['CODEX_SWITCH_HOME'] = str(home)
             env['SWIDEX_SMOKE_DIR'] = str(home)
             env['SWIDEX_MOCK_RELAY'] = base_url
-            env['CARGO_TARGET_DIR'] = str(args.repo.resolve() / 'src-tauri' / 'target')
-            cargo_env = os.environ.copy()
-            cargo_env.update({k: v for k, v in env.items() if not k.endswith('_PROXY')})
             fixture_started = False
             cargo = ['cargo', 'test', '--locked', '--manifest-path', str(args.repo.resolve() / 'src-tauri' / 'Cargo.toml'), '--lib']
             try:
                 if args.protocol_only:
                     (codex_home / 'config.toml').write_text(config, encoding='utf-8')
                 else:
-                    build = subprocess.run(cargo + ['--no-run'], cwd=args.repo, env=cargo_env, capture_output=True, text=True, timeout=1200)
+                    build = subprocess.run(cargo + ['--no-run', '--message-format=json'], cwd=args.repo, env=os.environ.copy(), capture_output=True, text=True, timeout=1200)
                     assert build.returncode == 0, 'Test build failed: ' + build.stderr[-5000:]
+                    artifacts = []
+                    for line in build.stdout.splitlines():
+                        try:
+                            item = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if (item.get('reason') == 'compiler-artifact'
+                                and item.get('target', {}).get('name') == 'swidex_lib'
+                                and item.get('profile', {}).get('test')
+                                and item.get('executable')):
+                            artifacts.append(Path(item['executable']))
+                    assert len(artifacts) == 1, f'Expected one swidex_lib test executable, found {artifacts}'
+                    test_executable = artifacts[0]
+                    test_command = [str(test_executable), 'native_relay_fixture', '--ignored', '--test-threads=1']
                     if os.name == 'nt':
                         import shutil
                         sidecar = args.repo / 'src-tauri' / 'binaries' / 'swidex-credential-x86_64-pc-windows-msvc.exe'
                         assert sidecar.is_file(), 'Build Windows credential sidecar first'
-                        shutil.copy2(sidecar, Path(env['CARGO_TARGET_DIR']) / 'debug' / 'deps' / 'swidex-credential.exe')
-                    cargo_env['SWIDEX_SMOKE_MODE'] = 'create'
+                        shutil.copy2(sidecar, test_executable.parent / 'swidex-credential.exe')
+                    env['SWIDEX_SMOKE_MODE'] = 'create'
                     fixture_started = True
-                    fixture = subprocess.run(cargo + ['native_relay_fixture', '--', '--ignored', '--test-threads=1'], cwd=args.repo, env=cargo_env, capture_output=True, text=True, timeout=120)
+                    fixture = subprocess.run(test_command, cwd=home, env=env, capture_output=True, text=True, timeout=120)
                     assert fixture.returncode == 0, 'Native fixture failed: ' + fixture.stdout[-3000:] + fixture.stderr[-3000:]
                     assert '1 passed' in fixture.stdout, 'Native fixture was not executed: ' + fixture.stdout[-3000:]
                     assert (codex_home / 'config.toml').is_file(), 'Native fixture did not produce config.toml'
@@ -135,8 +148,8 @@ timeout_ms = 60000
                 result = subprocess.run(cli + ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', 'reply TEST_OK'], cwd=home, env=env, capture_output=True, text=True, timeout=45)
             finally:
                 if fixture_started:
-                    cargo_env['SWIDEX_SMOKE_MODE'] = 'cleanup'
-                    cleanup = subprocess.run(cargo + ['native_relay_fixture', '--', '--ignored', '--test-threads=1'], cwd=args.repo, env=cargo_env, capture_output=True, text=True, timeout=120)
+                    env['SWIDEX_SMOKE_MODE'] = 'cleanup'
+                    cleanup = subprocess.run(test_command, cwd=home, env=env, capture_output=True, text=True, timeout=120)
                     if cleanup.returncode != 0 or '1 passed' not in cleanup.stdout:
                         print('Native credential cleanup failed: ' + cleanup.stdout[-2000:] + cleanup.stderr[-2000:], file=sys.stderr)
                         raise RuntimeError('Native fixture cleanup failed')

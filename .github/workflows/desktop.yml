@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -82,9 +86,29 @@ jobs:
         run: python scripts/test-native.py --codex .smoke/node_modules/@openai/codex/bin/codex.js --node (Get-Command node).Source
       - name: Build installers
         run: npm run tauri -- build --bundles "${{ matrix.bundles }}"
+      - name: Verify Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $installed = Join-Path $env:RUNNER_TEMP 'swidex-installed'
+          $result = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$installed" -PassThru -Wait
+          if ($result.ExitCode -ne 0) { throw "Installer exited with $($result.ExitCode)" }
+          if (!(Test-Path (Join-Path $installed 'swidex-credential.exe'))) { throw 'Missing installed credential helper' }
+          if (!(Test-Path (Join-Path $installed 'swidex.exe'))) { throw 'Missing installed Swidex binary' }
+      - name: Verify Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          dpkg-deb --info src-tauri/target/release/bundle/deb/*.deb
+          image="$(find "$PWD/src-tauri/target/release/bundle/appimage" -name '*.AppImage' -print -quit)"
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/swidex
       - name: Verify macOS app signature
         if: runner.os == 'macOS'
-        run: codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Swidex.app
+        run: |
+          codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Swidex.app
+          hdiutil verify src-tauri/target/release/bundle/dmg/*.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: Swidex-${{ matrix.name }}

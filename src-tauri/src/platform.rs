@@ -3,10 +3,9 @@ use std::{env, path::PathBuf, process::Command};
 pub(super) fn curl() -> Command {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         let system_root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let mut command = Command::new(PathBuf::from(system_root).join("System32/curl.exe"));
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        silent(&mut command);
         command
     }
     #[cfg(target_os = "macos")]
@@ -17,6 +16,15 @@ pub(super) fn curl() -> Command {
     {
         Command::new("curl")
     }
+}
+
+pub(super) fn silent(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
 }
 
 pub(super) fn codex_command() -> Option<PathBuf> {

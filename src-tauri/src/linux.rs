@@ -123,6 +123,42 @@ pub(super) fn set_envs(base_url: &str, key: &str) -> LaunchctlSetReport {
     }
 }
 
+const SHELL_START: &str = "# >>> Swidex API environment >>>";
+const SHELL_END: &str = "# <<< Swidex API environment <<<";
+
+pub(super) fn shell_cleanup(content: &str) -> (String, usize) {
+    let mut output = String::new();
+    let mut lines = content.split_inclusive('\n').peekable();
+    let mut removed = 0;
+    while let Some(line) = lines.next() {
+        if line.trim_end() != SHELL_START {
+            output.push_str(line);
+            continue;
+        }
+        let mut block = String::from(line);
+        let mut block_lines = 1;
+        let mut complete = false;
+        for line in lines.by_ref() {
+            block.push_str(line);
+            block_lines += 1;
+            if line.trim_end() == SHELL_END {
+                complete = true;
+                break;
+            }
+        }
+        if complete {
+            removed += block_lines;
+        } else {
+            output.push_str(&block);
+        }
+    }
+    (output, removed)
+}
+
+pub(super) fn shell_block(exports: &str) -> String {
+    format!("{SHELL_START}\n{exports}\n{SHELL_END}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +173,17 @@ mod tests {
         removal.unwrap();
         assert!(read_secret(&account).unwrap().is_none());
     }
+    #[test]
+    fn shell_cleanup_preserves_unmanaged_exports() {
+        let user = "export PATH=/custom:$PATH OPENAI_API_KEY=manual\nexport HTTPS_PROXY=http://example.test\n";
+        let block = shell_block("export OPENAI_API_KEY=swidex");
+        let (output, removed) = shell_cleanup(&format!("{user}{block}\n"));
+        assert_eq!(output, user);
+        assert_eq!(removed, 3);
+        let incomplete = format!("{user}{SHELL_START}\n");
+        assert_eq!(shell_cleanup(&incomplete), (incomplete, 0));
+    }
+
     #[test]
     fn keyring_arguments_are_namespaced_and_do_not_include_secret() {
         let command = secret_command("store", "swidex-provider-test");

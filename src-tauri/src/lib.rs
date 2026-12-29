@@ -12,6 +12,7 @@ use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 const CONFIG_FILE: &str = ".codex/config.toml";
@@ -55,6 +56,14 @@ const SHELL_FILES: [&str; 5] = [
     ".bashrc",
     ".profile",
 ];
+
+static CONFIG_MUTATION: Mutex<()> = Mutex::new(());
+
+fn config_mutation() -> Result<MutexGuard<'static, ()>, String> {
+    CONFIG_MUTATION
+        .lock()
+        .map_err(|_| "配置正在使用，请重开 Swidex 后重试。".into())
+}
 
 const SUSPICIOUS_DOMAINS: [&str; 2] = ["anyrouter", "muyuan.do"];
 
@@ -172,6 +181,7 @@ fn set_history_unify(
     migrate_existing: bool,
     restore_migrated: bool,
 ) -> Result<OperationResult, String> {
+    let _operation = config_mutation()?;
     let home = home_dir()?;
     let stamp = timestamp();
     let mut actions = Vec::new();
@@ -242,7 +252,10 @@ fn set_history_unify(
             unified_session_history: enabled,
         },
     )?;
-    commands.push(format!("write {}", display_path(&home.join(SETTINGS_FILE))));
+    commands.push(format!(
+        "write {}",
+        display_path(&profile_storage(&home).join(SETTINGS_FILE))
+    ));
     results.push(format!("settings: unified_session_history={}", enabled));
 
     if enabled && migrate_existing {
@@ -310,6 +323,7 @@ fn set_history_unify(
 
 #[tauri::command]
 fn use_chatgpt() -> Result<OperationResult, String> {
+    let _operation = config_mutation()?;
     let mut actions = Vec::new();
     let mut backups = Vec::new();
     let mut commands = Vec::new();
@@ -454,6 +468,7 @@ fn use_proxy_impl(
     persist_key: bool,
     profile_id: String,
 ) -> Result<OperationResult, String> {
+    let _operation = config_mutation()?;
     let trimmed_key = key.trim();
     if trimmed_key.is_empty() {
         return Err("API Key 不能为空。".to_string());
@@ -492,11 +507,14 @@ fn use_proxy_impl(
         &normalized_url,
         if persist_key { None } else { Some(&profile_id) },
     )?;
-    // Validate the relay before replacing the credential used by a running provider.
-    if read_keychain_secret(&profile_id)?.as_deref() != Some(trimmed_key) {
-        write_keychain_secret(&profile_id, trimmed_key)?;
-    }
-    save_catalog(&home, &mut doc, &catalog)?;
+    commit_proxy_configuration(
+        &home,
+        &config_path,
+        &mut doc,
+        &catalog,
+        &profile_id,
+        trimmed_key,
+    )?;
     let missing = &catalog.unmatched_ids;
     results.push(format!(
         "已同步 {} 个具有完整元数据的模型；其余 {} 个未加入 Codex 目录。",
@@ -506,7 +524,6 @@ fn use_proxy_impl(
     if !missing.is_empty() {
         results.push(format!("缺少模型元数据的 ID：{}", missing.join("、")));
     }
-    write_config(&config_path, &doc)?;
     commands.push(format!("write {}", display_path(&config_path)));
     actions.push(format!("已写入中转站 base_url：{}", normalized_url));
     results.push("config.toml: model_provider=codex。".to_string());
@@ -594,11 +611,79 @@ fn use_proxy_impl(
     })
 }
 
+fn commit_proxy_configuration(
+    home: &Path,
+    config: &Path,
+    doc: &mut DocumentMut,
+    catalog: &ModelCatalog,
+    profile: &str,
+    key: &str,
+) -> Result<(), String> {
+    let previous = read_keychain_secret(profile)?;
+    let changed = previous.as_deref() != Some(key);
+    if changed {
+        write_keychain_secret(profile, key)?;
+    }
+    if let Err(error) = commit_proxy_files(home, config, doc, catalog) {
+        let rollback = if !changed {
+            Ok(())
+        } else if let Some(previous) = previous {
+            write_keychain_secret(profile, &previous)
+        } else {
+            delete_keychain_secret(profile)
+        };
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(_) => Err(format!(
+                "{error} 凭据恢复失败，请在 Swidex 中检查该站点的密钥。"
+            )),
+        };
+    }
+    Ok(())
+}
+
+fn commit_proxy_files(
+    home: &Path,
+    config: &Path,
+    doc: &mut DocumentMut,
+    catalog: &ModelCatalog,
+) -> Result<(), String> {
+    let root = profile_storage(home);
+    let mut old_files = Vec::new();
+    for path in [root.join(MODEL_CATALOG_STATE), root.join(MODEL_CATALOG)] {
+        let content = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(to_string_err(err)),
+        };
+        old_files.push((path, content));
+    }
+    let result = save_catalog(home, doc, catalog).and_then(|_| write_config(config, doc));
+    if let Err(error) = result {
+        let mut rollback_failed = false;
+        for (path, content) in old_files {
+            let restored = match content {
+                Some(bytes) => write_atomic(&path, &bytes).map(|_| ()),
+                None if path.exists() => fs::remove_file(&path).map_err(to_string_err),
+                None => Ok(()),
+            };
+            rollback_failed |= restored.is_err();
+        }
+        return Err(if rollback_failed {
+            format!("{error} 模型目录恢复失败，请检查 Swidex 的配置备份。")
+        } else {
+            error
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn save_provider_secret(profile_id: String, key: String) -> Result<(), String> {
+    let _operation = config_mutation()?;
     let trimmed_key = key.trim();
     if trimmed_key.is_empty() {
-        return delete_provider_secret(profile_id);
+        return delete_keychain_secret(&profile_id);
     }
     write_keychain_secret(&profile_id, trimmed_key)
 }
@@ -610,6 +695,7 @@ fn get_provider_secret(profile_id: String) -> Result<Option<String>, String> {
 
 #[tauri::command]
 fn delete_provider_secret(profile_id: String) -> Result<(), String> {
+    let _operation = config_mutation()?;
     delete_keychain_secret(&profile_id)
 }
 
@@ -674,6 +760,7 @@ fn backup_history() -> Result<OperationResult, String> {
 
 #[tauri::command]
 fn reset_auth() -> Result<OperationResult, String> {
+    let _operation = config_mutation()?;
     let home = home_dir()?;
     let stamp = timestamp();
     let auth = codex_path(&home, AUTH_FILE);
@@ -873,6 +960,15 @@ fn codex_path(home: &Path, relative: &str) -> PathBuf {
     home.join(relative)
 }
 
+fn profile_storage(home: &Path) -> PathBuf {
+    let codex = codex_path(home, ".codex");
+    if codex == home.join(".codex") {
+        home.to_owned()
+    } else {
+        codex
+    }
+}
+
 fn timestamp() -> String {
     Local::now().format("%Y%m%d-%H%M%S").to_string()
 }
@@ -913,7 +1009,7 @@ fn write_config(path: &Path, doc: &DocumentMut) -> Result<(), String> {
 }
 
 fn read_settings(home: &Path) -> SwidexSettings {
-    let path = home.join(SETTINGS_FILE);
+    let path = profile_storage(home).join(SETTINGS_FILE);
     fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<SwidexSettings>(&text).ok())
@@ -921,7 +1017,7 @@ fn read_settings(home: &Path) -> SwidexSettings {
 }
 
 fn save_settings(home: &Path, settings: &SwidexSettings) -> Result<(), String> {
-    let path = home.join(SETTINGS_FILE);
+    let path = profile_storage(home).join(SETTINGS_FILE);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(to_string_err)?;
     }
@@ -1054,7 +1150,7 @@ fn install_proxy_catalog(
 }
 
 fn prepare_catalog(home: &Path, ids: &[String]) -> Result<ModelCatalog, String> {
-    let catalog_path = home.join(MODEL_CATALOG);
+    let catalog_path = profile_storage(home).join(MODEL_CATALOG);
     let bundled = catalog_update::public_models(home);
     let mut sources = Vec::new();
     // A previous output must not mask upgraded bundled metadata. Keep its
@@ -1089,10 +1185,10 @@ fn prepare_catalog(home: &Path, ids: &[String]) -> Result<ModelCatalog, String> 
 }
 
 fn save_catalog(home: &Path, doc: &mut DocumentMut, catalog: &ModelCatalog) -> Result<(), String> {
-    let catalog_path = home.join(MODEL_CATALOG);
-    fs::create_dir_all(home.join(".swidex")).map_err(to_string_err)?;
+    let catalog_path = profile_storage(home).join(MODEL_CATALOG);
+    fs::create_dir_all(profile_storage(home).join(".swidex")).map_err(to_string_err)?;
     let current = doc.get("model_catalog_json").and_then(|v| v.as_str());
-    let state_path = home.join(MODEL_CATALOG_STATE);
+    let state_path = profile_storage(home).join(MODEL_CATALOG_STATE);
     let mut state: serde_json::Value = if current == catalog_path.to_str() {
         serde_json::from_slice(&fs::read(&state_path).map_err(to_string_err)?)
             .map_err(to_string_err)?
@@ -1126,11 +1222,11 @@ fn save_catalog(home: &Path, doc: &mut DocumentMut, catalog: &ModelCatalog) -> R
 }
 
 fn restore_model_catalog(home: &Path, doc: &mut DocumentMut) -> Result<(), String> {
-    let path = home.join(MODEL_CATALOG);
+    let path = profile_storage(home).join(MODEL_CATALOG);
     if doc.get("model_catalog_json").and_then(|v| v.as_str()) != path.to_str() {
         return Ok(());
     }
-    let bytes = fs::read(home.join(MODEL_CATALOG_STATE)).map_err(to_string_err)?;
+    let bytes = fs::read(profile_storage(home).join(MODEL_CATALOG_STATE)).map_err(to_string_err)?;
     let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(to_string_err)?;
     if let Some(auto) = state["automaticModel"].as_str() {
         if doc.get("model").and_then(|m| m.as_str()) == Some(auto) {
@@ -1294,32 +1390,58 @@ fn build_history_unify_status(home: &Path, doc: Option<&DocumentMut>) -> History
     }
 }
 
-fn backup_generation_count(home: &Path, name: &str) -> usize {
-    fs::read_dir(home.join(BACKUP_ROOT).join(name))
+fn matching_history_backups(root: &Path, codex: &Path, family: &str) -> Vec<PathBuf> {
+    let Ok(codex) = fs::canonicalize(codex) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = fs::read_dir(root.join(BACKUP_ROOT).join(family))
         .ok()
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().is_dir())
-                .count()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            fs::read(path.join("meta.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<HistoryBackupMeta>(&bytes).ok())
+                .and_then(|meta| fs::canonicalize(meta.codex_home).ok())
+                .is_some_and(|source| source == codex)
         })
-        .unwrap_or(0)
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn backup_generation_count(home: &Path, family: &str) -> usize {
+    matching_history_backups(home, &codex_path(home, ".codex"), family).len()
 }
 
 fn clean_shell_file(path: &Path) -> Result<usize, String> {
     let text = fs::read_to_string(path).map_err(to_string_err)?;
-    let mut removed = 0usize;
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        if is_shell_residue_line(line) {
-            removed += 1;
-        } else {
-            kept.push(line);
+    #[cfg(target_os = "linux")]
+    {
+        let (updated, removed) = linux::shell_cleanup(&text);
+        if removed > 0 {
+            write_atomic(path, updated.as_bytes())?;
         }
+        Ok(removed)
     }
-    let trailing_newline = if text.ends_with('\n') { "\n" } else { "" };
-    fs::write(path, format!("{}{}", kept.join("\n"), trailing_newline)).map_err(to_string_err)?;
-    Ok(removed)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut removed = 0usize;
+        let mut kept = Vec::new();
+        for line in text.lines() {
+            if is_shell_residue_line(line) {
+                removed += 1;
+            } else {
+                kept.push(line);
+            }
+        }
+        let trailing_newline = if text.ends_with('\n') { "\n" } else { "" };
+        fs::write(path, format!("{}{}", kept.join("\n"), trailing_newline))
+            .map_err(to_string_err)?;
+        Ok(removed)
+    }
 }
 
 fn is_shell_residue_line(line: &str) -> bool {
@@ -1570,8 +1692,8 @@ fn delete_keychain_secret(profile_id: &str) -> Result<(), String> {
 
 fn keychain_account(profile_id: &str) -> Result<String, String> {
     let trimmed = profile_id.trim();
-    if trimmed.is_empty() {
-        return Err("中转站 ID 不能为空。".to_string());
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("中转站 ID 无效。".to_string());
     }
     Ok(format!("swidex-provider-{}", trimmed))
 }
@@ -1602,7 +1724,14 @@ fn persist_proxy_env(path: &Path, base_url: &str, key: &str) -> Result<(), Strin
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(to_string_err)?;
     }
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(to_string_err(err)),
+    };
+    #[cfg(target_os = "linux")]
+    let cleaned = linux::shell_cleanup(&existing).0;
+    #[cfg(not(target_os = "linux"))]
     let cleaned = existing
         .lines()
         .filter(|line| !is_proxy_env_line(line))
@@ -1613,11 +1742,14 @@ fn persist_proxy_env(path: &Path, base_url: &str, key: &str) -> Result<(), Strin
         .map(|(env_key, value)| format!("export {}={}", env_key, shell_double_quote(value)))
         .collect::<Vec<_>>()
         .join("\n");
+    #[cfg(target_os = "linux")]
+    let proxy_exports = linux::shell_block(&proxy_exports);
     let next = if cleaned.trim().is_empty() {
         format!("{}\n", proxy_exports)
     } else {
-        format!("{}\n{}\n", cleaned, proxy_exports)
+        format!("{}\n{}\n", cleaned.trim_end_matches('\n'), proxy_exports)
     };
+    let path = existing_target(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("缺少 Shell 文件目录")?)
         .map_err(to_string_err)?;
     tmp.write_all(next.as_bytes()).map_err(to_string_err)?;
@@ -1633,6 +1765,7 @@ fn proxy_env_pairs<'a>(base_url: &'a str, key: &'a str) -> [(&'static str, &'a s
     ]
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn is_proxy_env_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') {
@@ -1759,7 +1892,7 @@ fn restore_official_history(
     home: &Path,
     stamp: &str,
 ) -> Result<(Option<String>, HistoryRewriteReport, Vec<String>), String> {
-    let backups = migration_backup_dirs(home);
+    let backups = matching_history_backups(home, &codex_path(home, ".codex"), UNIFY_BACKUP_DIR);
     if backups.is_empty() {
         return Ok((
             None,
@@ -1816,8 +1949,13 @@ fn create_history_backup(
     family: &str,
     kind: &str,
 ) -> Result<PathBuf, String> {
-    let backup_dir = home.join(BACKUP_ROOT).join(family).join(stamp);
-    fs::create_dir_all(&backup_dir).map_err(to_string_err)?;
+    let backup_root = home.join(BACKUP_ROOT).join(family);
+    fs::create_dir_all(&backup_root).map_err(to_string_err)?;
+    let generation = tempfile::Builder::new()
+        .prefix(&format!("{stamp}-"))
+        .tempdir_in(backup_root)
+        .map_err(to_string_err)?;
+    let backup_dir = generation.path();
     copy_history_source_if_exists(home, SESSIONS_DIR, &backup_dir.join("sessions"))?;
     copy_history_source_if_exists(
         home,
@@ -1826,7 +1964,17 @@ fn create_history_backup(
     )?;
     let state = codex_path(home, STATE_FILE);
     if state.exists() {
-        fs::copy(&state, backup_dir.join("state_5.sqlite")).map_err(to_string_err)?;
+        let db = rusqlite::Connection::open_with_flags(
+            &state,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(to_string_err)?;
+        db.backup(
+            rusqlite::DatabaseName::Main,
+            backup_dir.join("state_5.sqlite"),
+            None,
+        )
+        .map_err(to_string_err)?;
     }
     let meta = HistoryBackupMeta {
         kind: kind.to_string(),
@@ -1835,30 +1983,15 @@ fn create_history_backup(
     };
     let meta_text = serde_json::to_string_pretty(&meta).map_err(to_string_err)?;
     fs::write(backup_dir.join("meta.json"), format!("{}\n", meta_text)).map_err(to_string_err)?;
-    Ok(backup_dir)
+    Ok(generation.keep())
 }
 
 fn copy_history_source_if_exists(home: &Path, source: &str, target: &Path) -> Result<(), String> {
-    let path = home.join(source);
+    let path = codex_path(home, source);
     if path.exists() {
         copy_dir_recursive(&path, target).map_err(to_string_err)?;
     }
     Ok(())
-}
-
-fn migration_backup_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = fs::read_dir(home.join(BACKUP_ROOT).join(UNIFY_BACKUP_DIR))
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    dirs.sort();
-    dirs
 }
 
 fn rewrite_history_files(home: &Path, from: &str, to: &str) -> Result<usize, String> {
@@ -1954,10 +2087,19 @@ fn session_meta_provider(path: &Path) -> Result<Option<String>, String> {
         .map(ToOwned::to_owned))
 }
 
+fn existing_target(path: &Path) -> Result<PathBuf, String> {
+    if path.is_symlink() {
+        fs::canonicalize(path).map_err(to_string_err)
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    let path = existing_target(path)?;
     let parent = path.parent().ok_or("无法定位文件所在目录")?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(to_string_err)?;
-    if let Ok(metadata) = fs::metadata(path) {
+    if let Ok(metadata) = fs::metadata(&path) {
         tmp.as_file()
             .set_permissions(metadata.permissions())
             .map_err(to_string_err)?;
@@ -2099,7 +2241,7 @@ fn run_codex_status(command: Option<PathBuf>, home: &Path) -> String {
     let Some(command) = command else {
         return "未找到 codex 命令".to_string();
     };
-    match Command::new(command)
+    match platform::silent(&mut Command::new(command))
         .env("CODEX_HOME", codex_path(home, ".codex"))
         .args(["login", "status"])
         .output()
@@ -2350,6 +2492,43 @@ mod tests {
         assert!(install_proxy_catalog(home, &mut doc, &["gpt-5.6-sol".into()]).is_err());
         assert_eq!(before, fs::read(home.join(MODEL_CATALOG)).unwrap());
         assert_eq!(doc["model"].as_str(), Some("gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn failed_config_commit_preserves_the_current_catalog() {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        let mut doc = DocumentMut::new();
+        install_proxy_catalog(home, &mut doc, &["gpt-6.3-astra".into()]).unwrap();
+        let original = fs::read(home.join(MODEL_CATALOG)).unwrap();
+        let invalid_config = home.join("directory-instead-of-config");
+        fs::create_dir(&invalid_config).unwrap();
+        let catalog = prepare_catalog(home, &["gpt-5.5".into()]).unwrap();
+        assert!(commit_proxy_files(home, &invalid_config, &mut doc, &catalog).is_err());
+        assert_eq!(fs::read(home.join(MODEL_CATALOG)).unwrap(), original);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(home.join(MODEL_CATALOG_STATE)).unwrap()
+            )
+            .unwrap()["automaticModel"],
+            "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
+    fn migration_backups_only_match_the_original_codex_directory() {
+        let temp = tempdir().unwrap();
+        let home = temp.path();
+        let source = home.join(".codex");
+        let unrelated = home.join("another-codex");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        let backup = create_history_backup(home, "20260101", UNIFY_BACKUP_DIR, "migrate").unwrap();
+        assert_eq!(
+            matching_history_backups(home, &source, UNIFY_BACKUP_DIR),
+            [backup]
+        );
+        assert!(matching_history_backups(home, &unrelated, UNIFY_BACKUP_DIR).is_empty());
     }
 
     #[test]
