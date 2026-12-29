@@ -107,7 +107,43 @@ const emptyDraft: EditableProvider = {
   persistKey: false
 };
 
+type ModelLibrary = {
+  version: number;
+  count: number;
+  updated: string;
+  added: string[];
+  warning: string | null;
+};
+
+const LAST_CHECK = "swidex.models.checked";
+
 function App() {
+  const [library, setLibrary] = useState<ModelLibrary | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [libraryNote, setLibraryNote] = useState("");
+
+  async function loadLibrary(manual: boolean) {
+    if (!isTauriRuntime()) return;
+    const last = Number(localStorage.getItem(LAST_CHECK));
+    const check = manual || !last || Date.now() - last >= 86400000;
+    if (check) {
+      localStorage.setItem(LAST_CHECK, String(Date.now()));
+      setChecking(true);
+      setLibraryNote("");
+    }
+    try {
+      const next = await invoke<ModelLibrary>("model_library", { check });
+      setLibrary(next);
+      if (next.warning && manual) setLibraryNote(next.warning);
+      else if (next.added.length) setLibraryNote(`新增 ${next.added.join("、")}。重新启用站点后生效。`);
+      else if (manual) setLibraryNote("已是最新版本。重新启用站点可同步模型。");
+    } catch (err) {
+      if (manual) setLibraryNote(String(err));
+    } finally {
+      if (check) setChecking(false);
+    }
+  }
+
   const [screen, setScreen] = useState<Screen>("list");
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [profiles, setProfiles] = useState<ProviderProfile[]>(() => readProfiles());
@@ -132,6 +168,7 @@ function App() {
 
   useEffect(() => {
     refreshDoctor();
+    void loadLibrary(false);
   }, []);
 
   useEffect(() => {
@@ -269,26 +306,20 @@ function App() {
       if (!isTauriRuntime()) {
         throw new Error("当前是网页预览模式，请在 Swidex App 中执行真实操作。");
       }
-      if (profile.id !== "current-proxy" && profile.id !== "official") {
-        await saveProviderSecret(profile.id, key);
-      }
+      const profileId = profile.id === "current-proxy" ? crypto.randomUUID() : profile.id;
       const next = await invoke<OperationResult>("use_proxy", {
         url: profile.url,
         key,
-        persistKey
+        persistKey,
+        profileId
       });
       setResult(next);
       setReport(next.report);
       recordOperation(next);
-      if (profile.id !== "current-proxy" && profile.id !== "official") {
-        setProfiles((current) =>
-          current.map((item) =>
-            item.id === profile.id
-              ? { ...item, hasKey: Boolean(key.trim()), key: undefined, persistKey }
-              : item
-          )
-        );
-      }
+      const saved = { ...profile, id: profileId, hasKey: true, key: undefined, persistKey };
+      setProfiles((current) => profile.id === "current-proxy"
+        ? [...current, saved]
+        : current.map((item) => item.id === profile.id ? saved : item));
       setProxyPrompt(null);
       setProxyKey("");
       setShowProxyKey(false);
@@ -306,11 +337,18 @@ function App() {
   }
 
   async function saveProfile(nextDraft: EditableProvider) {
-    const id = nextDraft.id || crypto.randomUUID();
+    const previous = profiles.find(item => item.id === nextDraft.id);
+    const active = previous && isProxyMode && sameProxyEndpoint(previous.url, report?.baseUrl ?? "");
+    // Keep the active provider's credential bound to its original endpoint.
+    const newEndpoint = active && !sameProxyEndpoint(previous.url, nextDraft.url);
+    const id = newEndpoint ? crypto.randomUUID() : nextDraft.id || crypto.randomUUID();
     const trimmedKey = nextDraft.key.trim();
     setTask("profile");
     setError(null);
     try {
+      if (active && !newEndpoint && !trimmedKey) {
+        throw new Error("当前站点正在使用此密钥。请先切换站点，再清空密钥。");
+      }
       if (isTauriRuntime()) {
         if (trimmedKey) {
           await saveProviderSecret(id, trimmedKey);
@@ -365,6 +403,7 @@ function App() {
   async function askEnableProxy(provider: ProviderProfile) {
     const key = await loadProviderSecret(provider);
     if (provider.hasKey && !key.trim()) return;
+    setError(null);
     setProxyPrompt(provider);
     setProxyKey(key);
     setProxyPersistKey(provider.persistKey ?? false);
@@ -411,7 +450,7 @@ function App() {
           </button>
           <div>
             <h1>中转站配置</h1>
-            <p>Key 会加密保存到 macOS 钥匙串，启用时自动带入。</p>
+            <p>密钥保存在 macOS 钥匙串。更改当前站点地址会另存为新站点。</p>
           </div>
         </header>
 
@@ -522,11 +561,14 @@ function App() {
         </div>
       </header>
 
+      {!profiles.length && !isProxyMode && (
+        <p className="first-relay">无需登录 ChatGPT。添加中转站，填写地址和 API Key，保存后点击「启用」。</p>
+      )}
       <section className="provider-list">
         {providers.map((provider) => {
           const active =
             provider.id === "official"
-              ? Boolean(report) && !isProxyMode
+              ? Boolean(report?.configExists) && !isProxyMode
               : isProxyMode && Boolean(report?.baseUrl) && sameProxyEndpoint(provider.url, report?.baseUrl ?? "");
           return (
             <article className={`provider-row ${active ? "active" : ""}`} key={provider.id}>
@@ -546,17 +588,30 @@ function App() {
                   onClick={() => (provider.id === "official" ? setConfirmChatgpt(true) : askEnableProxy(provider))}
                   disabled={task !== null}
                 >
-                  {task === "proxy" || task === "chatgpt" ? "处理中" : active ? "重启" : "启用"}
+                  {task === "proxy" || task === "chatgpt" ? "处理中" : active ? "重新启用" : "启用"}
                 </button>
                 {provider.id !== "official" && <button onClick={() => openEditor(provider)}>编辑</button>}
                 {provider.id !== "official" && provider.id !== "current-proxy" && (
-                  <button className="danger-text" onClick={() => removeProfile(provider.id)}>删除</button>
+                  <button className="danger-text" disabled={active || task !== null} title={active ? "切换到其他站点后才能删除当前密钥" : undefined} onClick={() => removeProfile(provider.id)}>删除</button>
                 )}
               </div>
             </article>
           );
         })}
       </section>
+
+      {isTauriRuntime() && (
+        <section className="model-library" aria-live="polite">
+          <div>
+            <strong>公开模型库</strong>
+            {library && <span>v{library.version} · {library.count} 个模型 · {library.updated}</span>}
+            <p>{libraryNote || "每天自动检查一次。可用模型取决于中转站返回的列表。"}</p>
+          </div>
+          <button disabled={checking} onClick={() => loadLibrary(true)}>
+            {checking ? "检查中…" : "检查模型更新"}
+          </button>
+        </section>
+      )}
 
       {(result || error) && (
         <section className={`toast-line ${error ? "bad" : "good"}`}>
@@ -667,6 +722,7 @@ function App() {
 
       {proxyPrompt && (
         <ProxyConfirmDialog
+          error={error}
           provider={proxyPrompt}
           apiKey={proxyKey}
           visible={showProxyKey}
@@ -894,6 +950,7 @@ function ConfirmDialog({
 }
 
 function ProxyConfirmDialog({
+  error,
   provider,
   apiKey,
   visible,
@@ -905,6 +962,7 @@ function ProxyConfirmDialog({
   onCancel,
   onConfirm
 }: {
+  error: string | null;
   provider: ProviderProfile;
   apiKey: string;
   visible: boolean;
@@ -921,8 +979,8 @@ function ProxyConfirmDialog({
       <section className="confirm-box">
         <h2>启用中转站</h2>
         <p>
-          将把 `model_provider` 切到 `codex`，写入 {provider.url}，并使用 `CODEX_API_KEY`。
-          这会改变 Codex 后续请求通道，请确认后再继续。
+          后续 Codex 请求将发送到 {provider.url}。无需登录 ChatGPT。
+          {persistKey ? "将使用 CODEX_API_KEY，并把密钥写入 shell 和 launchctl。" : "Codex 将从 macOS 钥匙串读取密钥。若曾开启持久化，已有环境变量会保留。"}
         </p>
         <label className="dialog-field">
           <span>API Key</span>
@@ -943,8 +1001,9 @@ function ProxyConfirmDialog({
           <span>持久化到 shell/launchctl</span>
           <HelpTip text="把 API 地址和 Key 写进 ~/.zshrc，并同步给 launchctl。这样新打开的终端或从 Dock 启动的 Codex 也能读到；软件内保存的 Key 另存在 macOS 钥匙串里。" />
         </label>
+        {error && <p className="relay-error" role="alert">{error}</p>}
         <div>
-          <button className="plain-button" onClick={onCancel}>取消</button>
+          <button className="plain-button" disabled={loading} onClick={onCancel}>取消</button>
           <button className="primary-button" onClick={onConfirm} disabled={loading || !apiKey.trim()}>
             {loading ? <Loader2 className="spin" /> : null}
             确认启用
@@ -1059,6 +1118,7 @@ function normalizeProxyPath(value: string) {
 
 function statusLabel(report: DoctorReport | null, riskCount: number) {
   if (!report) return "状态读取中";
+  if (!report.configExists && !riskCount) return "尚未配置";
   if (report.historyUnify.configUnified) return "官方模式 · 统一历史";
   if (report.modelProvider === "codex") return "中转站模式";
   if (riskCount > 0) return "可能走中转站";

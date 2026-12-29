@@ -8,7 +8,7 @@ Swidex 是一款专为 macOS 打造的 Codex 桌面工具。在 **ChatGPT 官方
 
 ![macOS](https://img.shields.io/badge/macOS-Desktop-111827?logo=apple&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.1.3-1688F8)
+![Version](https://img.shields.io/badge/version-0.1.4-1688F8)
 
 </div>
 
@@ -76,6 +76,15 @@ Swidex 目前面向 macOS，当前本地发布产物为 Apple Silicon（`aarch64
 > [!IMPORTANT]
 > 当前本地分享版没有 Apple Developer ID 签名与 Apple 公证。macOS Gatekeeper 可能阻止首次打开；正式公开分发前仍建议完成签名与公证。相关测试说明见“本地分享与 Gatekeeper”。
 
+## 未登录时直接使用中转站
+
+1. 使用支持供应商 `auth.command` 的新版 Codex。在 Swidex 里添加中转站，填写名称、Base URL 和 API Key，保存后点击「启用」并确认。
+2. 保持「持久化到 shell/launchctl」关闭。Swidex 从内置公开模型库开始匹配，无需 ChatGPT 账号、`auth.json` 或已有的模型缓存。站点需要支持 `GET /v1/models`、至少一个有可见元数据的同名模型，以及 `POST /v1/responses`。
+3. 首次启动或重新打开 Codex，按 macOS 提示允许读取钥匙串。没有指定模型时，Swidex 自动选择站点支持的可见模型。手动指定过的模型会保留，若站点不提供该模型，请在 Codex 中改选。
+4. 切回官方时，Swidex 清除自己自动选择且用户未修改的默认模型，并恢复原有目录配置。使用官方服务仍需官方账号。
+
+旧版 Codex 如不支持命令认证，建议先更新。兼容选项「持久化到 shell/launchctl」使用 `CODEX_API_KEY`，会把明文密钥写入 shell 配置。取消勾选不会清理以前持久化的变量。
+
 ## 安全与隐私
 
 - API Key 默认保存到 macOS Keychain；浏览器存储只保留中转站元数据和 Key 状态标记。
@@ -126,10 +135,14 @@ wire_api = "responses"
 requires_openai_auth = false
 base_url = "https://example.com/v1"
 supports_websockets = false
-env_key = "CODEX_API_KEY"
+
+[model_providers.codex.auth]
+command = "/usr/bin/security"
+args = ["find-generic-password", "-s", "Swidex Proxy API Keys", "-a", "swidex-provider-<profile-id>", "-w"]
+timeout_ms = 60000
 ```
 
-切换到 ChatGPT 官方账号时，Swidex 会移除第三方 `base_url` / `env_key` 及相关环境变量残留，但不会主动删除登录缓存或让你退出账号。
+切换到 ChatGPT 官方账号时，Swidex 会移除第三方 `base_url` / `auth` / `env_key` 及相关环境变量残留，但不会主动删除登录缓存或让你退出账号。
 
 ## 本地开发与构建
 
@@ -152,7 +165,7 @@ npm run tauri build
 
 ```text
 src-tauri/target/release/bundle/macos/Swidex.app
-src-tauri/target/release/bundle/dmg/Swidex_0.1.2_aarch64.dmg
+src-tauri/target/release/bundle/dmg/Swidex_0.1.4_aarch64.dmg
 ```
 
 ## 本地分享与 Gatekeeper
@@ -168,7 +181,7 @@ bash scripts/resign-local-dmg.sh
 生成的文件位于：
 
 ```text
-src-tauri/target/release/bundle/dmg/Swidex_0.1.2_aarch64-local-ad-hoc.dmg
+src-tauri/target/release/bundle/dmg/Swidex_0.1.4_aarch64-local-ad-hoc.dmg
 ```
 
 安装到 `/Applications` 后，如果 macOS 仍阻止打开，可由测试者明确确认来源后执行：
@@ -188,10 +201,16 @@ open /Applications/Swidex.app
 
 </div>
 
-### 中转站模型列表（0.1.3）
+### 中转站模型列表（0.1.4）
+
+启动时每 24 小时最多自动检查一次，也可在主界面点击「检查模型更新」。Swidex 从本仓库 main 分支读取 `src-tauri/model-data/manifest.json`，只下载指定 OpenAI Codex 提交中的目录，验证 SHA-256、字段和可见性。更新请求不包含中转地址、密钥或账号数据。检查失败沿用已有版本，本地更新损坏则回退到内置版。
+
+公开模型库独立缓存到 `~/.swidex/public-models.json`。后台检查不会改动已启用的站点、Codex 配置或账号缓存。需要应用新模型时，重新启用站点并重开 Codex。
 
 切换中转站（或再次启用当前站点）时，Swidex 请求 `/v1/models`，按站点返回结果生成 `~/.swidex/codex-models.json`，并配置 Codex 的 `model_catalog_json`。Codex 在 API 模式下不会自动使用官方账号的模型缓存，因此仅重启客户端或刷新缓存无法显示新增模型。
 
-模型的上下文、推理等级、工具和指令元数据从本机 `~/.codex/models_cache.json` 匹配，保留原有隐藏标记。没有匹配元数据的模型（例如图片模型）不会被猜测加入，结果日志会显示数量。如果没有任何匹配，请先切回官方账号刷新模型列表，再启用中转。请求失败或目录无法生成时保留当前通道。
+Swidex 按模型 ID 匹配元数据，优先使用本机 `~/.codex/models_cache.json`，其次使用可选的 `~/.swidex/model-metadata.json`、已校验的公开目录（无更新时用内置版），最后用以前生成的目录补缺。若旧目录中的模型已隐藏，内置数据不会将其重新显示。日志列出缺少元数据的模型 ID。请求失败或没有任何匹配项时保留当前通道。
+
+新模型可通过更新官方 Codex 缓存补齐，也可以将可信来源提供的完整 Codex 模型条目放进 `~/.swidex/model-metadata.json`，格式为 `{"models": [...]}`。再次启用中转站后重开 Codex 即可加载匹配结果。中转站仍需在 `/v1/models` 返回该模型 ID，并支持实际请求。内置目录包含较新的推理等级。若 Codex 报告无法解析 `max` 或 `ultra`，请更新 Codex 客户端。内置目录的来源见 [模型数据说明](src-tauri/model-data/README.md)。
 
 切回官方账号会恢复切换前的自定义目录配置。站点配置、钥匙串、历史记录和 Codex 账号缓存均保留。升级 App 时保留应用标识 `dev.awu.swidex`，替换应用程序包即可，无需删除用户数据。

@@ -1,3 +1,4 @@
+mod catalog_update;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -428,13 +429,23 @@ fn use_chatgpt() -> Result<OperationResult, String> {
 }
 
 #[tauri::command]
-async fn use_proxy(url: String, key: String, persist_key: bool) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || use_proxy_impl(url, key, persist_key))
+async fn use_proxy(
+    url: String,
+    key: String,
+    persist_key: bool,
+    profile_id: String,
+) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || use_proxy_impl(url, key, persist_key, profile_id))
         .await
         .map_err(|err| err.to_string())?
 }
 
-fn use_proxy_impl(url: String, key: String, persist_key: bool) -> Result<OperationResult, String> {
+fn use_proxy_impl(
+    url: String,
+    key: String,
+    persist_key: bool,
+    profile_id: String,
+) -> Result<OperationResult, String> {
     let trimmed_key = key.trim();
     if trimmed_key.is_empty() {
         return Err("API Key 不能为空。".to_string());
@@ -466,32 +477,50 @@ fn use_proxy_impl(url: String, key: String, persist_key: bool) -> Result<Operati
     // Fetch before changing the active configuration. A failed refresh must not
     // silently reuse another relay's catalog or partially switch providers.
     let model_ids = fetch_proxy_models(&normalized_url, trimmed_key)?;
-    let catalog_count = install_proxy_catalog(&home, &mut doc, &model_ids)?;
+    let catalog = prepare_catalog(&home, &model_ids)?;
+    upsert_proxy_provider(
+        &mut doc,
+        &normalized_url,
+        if persist_key { None } else { Some(&profile_id) },
+    )?;
+    // Validate the relay before replacing the credential used by a running provider.
+    if read_keychain_secret(&profile_id)?.as_deref() != Some(trimmed_key) {
+        write_keychain_secret(&profile_id, trimmed_key)?;
+    }
+    save_catalog(&home, &mut doc, &catalog)?;
+    let missing = &catalog.unmatched_ids;
     results.push(format!(
         "已同步 {} 个具有完整元数据的模型；其余 {} 个未加入 Codex 目录。",
-        catalog_count,
-        model_ids.len().saturating_sub(catalog_count)
+        catalog.models.len(),
+        missing.len()
     ));
-    upsert_proxy_provider(&mut doc, &normalized_url);
+    if !missing.is_empty() {
+        results.push(format!("缺少模型元数据的 ID：{}", missing.join("、")));
+    }
     write_config(&config_path, &doc)?;
     commands.push(format!("write {}", display_path(&config_path)));
     actions.push(format!("已写入中转站 base_url：{}", normalized_url));
     results.push("config.toml: model_provider=codex。".to_string());
     results.push(format!("base_url: {}", normalized_url));
-    results.push("env_key: CODEX_API_KEY".to_string());
-
-    set_runtime_proxy_envs(&normalized_url, trimmed_key);
-    commands.push(format!("setenv OPENAI_BASE_URL {}", normalized_url));
-    commands.push("setenv OPENAI_API_KEY ***".to_string());
-    commands.push("setenv CODEX_API_KEY ***".to_string());
-    actions.push(
-        "已在 Swidex 当前进程设置 OPENAI_BASE_URL、OPENAI_API_KEY 和 CODEX_API_KEY。".to_string(),
-    );
-    results.push(format!("OPENAI_BASE_URL: {}", normalized_url));
-    results.push("OPENAI_API_KEY: 已设置（日志已隐藏明文）。".to_string());
-    results.push("CODEX_API_KEY: 已设置（日志已隐藏明文）。".to_string());
+    results.push(if persist_key {
+        "env_key: CODEX_API_KEY".to_string()
+    } else {
+        "认证：macOS Keychain".to_string()
+    });
 
     if persist_key {
+        set_runtime_proxy_envs(&normalized_url, trimmed_key);
+        commands.push(format!("setenv OPENAI_BASE_URL {}", normalized_url));
+        commands.push("setenv OPENAI_API_KEY ***".to_string());
+        commands.push("setenv CODEX_API_KEY ***".to_string());
+        actions.push(
+            "已在 Swidex 当前进程设置 OPENAI_BASE_URL、OPENAI_API_KEY 和 CODEX_API_KEY。"
+                .to_string(),
+        );
+        results.push(format!("OPENAI_BASE_URL: {}", normalized_url));
+        results.push("OPENAI_API_KEY: 已设置（日志已隐藏明文）。".to_string());
+        results.push("CODEX_API_KEY: 已设置（日志已隐藏明文）。".to_string());
+
         let zshrc = home.join(".zshrc");
         if zshrc.exists() {
             if let Some(backup) = backup_file(&zshrc, &stamp)? {
@@ -530,8 +559,8 @@ fn use_proxy_impl(url: String, key: String, persist_key: bool) -> Result<Operati
             actions.push("launchctl 环境变量同步未成功，请查看结果日志。".to_string());
         }
     } else {
-        actions.push("未持久化 API key。可用下方临时命令从终端启动 Codex。".to_string());
-        results.push("CODEX_API_KEY: 未持久化。".to_string());
+        actions.push("API Key 已保存在 macOS Keychain，Codex 将按需读取。".to_string());
+        results.push("API Key: macOS Keychain（未写入配置文件）。".to_string());
     }
 
     let report = build_doctor_report();
@@ -542,12 +571,7 @@ fn use_proxy_impl(url: String, key: String, persist_key: bool) -> Result<Operati
         message: if persist_key {
             "关闭并重新打开终端或相关应用后，持久化的 API 环境变量才会被新进程继承。".to_string()
         } else {
-            format!(
-                "临时启动命令：OPENAI_BASE_URL=\"{}\" OPENAI_API_KEY=\"{}\" CODEX_API_KEY=\"{}\" codex",
-                normalized_url,
-                mask_key(trimmed_key),
-                mask_key(trimmed_key)
-            )
+            "重新打开 Codex 后即可使用；首次读取钥匙串时可能需要授权。".to_string()
         },
         backups,
         actions,
@@ -682,6 +706,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             doctor,
+            catalog_update::model_library,
             set_history_unify,
             use_chatgpt,
             use_proxy,
@@ -882,6 +907,15 @@ fn save_settings(home: &Path, settings: &SwidexSettings) -> Result<(), String> {
 // Keep a separate catalog rather than changing Codex's account-bound cache.
 const MODEL_CATALOG: &str = ".swidex/codex-models.json";
 const MODEL_CATALOG_STATE: &str = ".swidex/model-catalog-state.json";
+const MODEL_CATALOG_SUPPLEMENT: &str = ".swidex/model-metadata.json";
+const BUNDLED_MODEL_CATALOG: &str = include_str!("../model-data/codex-models.json");
+
+#[derive(serde::Serialize)]
+struct ModelCatalog {
+    models: Vec<serde_json::Value>,
+    #[serde(skip)]
+    unmatched_ids: Vec<String>,
+}
 
 fn fetch_proxy_models(url: &str, key: &str) -> Result<Vec<String>, String> {
     if key.chars().any(char::is_control) {
@@ -893,6 +927,7 @@ fn fetch_proxy_models(url: &str, key: &str) -> Result<Vec<String>, String> {
         .replace('"', "\\\"");
     let mut child = Command::new("/usr/bin/curl")
         .args([
+            "-q",
             "--silent",
             "--fail",
             "--connect-timeout",
@@ -932,7 +967,7 @@ fn parse_proxy_model_ids(response: &serde_json::Value) -> Result<Vec<String>, St
     let mut ids = Vec::new();
     for model in data {
         if let Some(id) = model.get("id").and_then(|v| v.as_str()) {
-            if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            if !id.is_empty() && !id.chars().any(char::is_control) && !ids.iter().any(|x| x == id) {
                 ids.push(id.to_string());
             }
         }
@@ -946,7 +981,7 @@ fn parse_proxy_model_ids(response: &serde_json::Value) -> Result<Vec<String>, St
 fn build_model_catalog(
     ids: &[String],
     sources: &[serde_json::Value],
-) -> Result<serde_json::Value, String> {
+) -> Result<ModelCatalog, String> {
     let mut metadata = BTreeMap::new();
     for source in sources {
         if let Some(models) = source.get("models").and_then(|v| v.as_array()) {
@@ -958,29 +993,61 @@ fn build_model_catalog(
         }
     }
     let mut models = Vec::new();
+    let mut unmatched_ids = Vec::new();
     for id in ids {
         if let Some(model) = metadata.get(id) {
             // Retain the exact reasoning, context, tool and instruction metadata.
             // Hidden/internal models and image generators must stay hidden.
             models.push(model.clone());
+        } else {
+            unmatched_ids.push(id.clone());
         }
     }
     if models.is_empty() {
-        return Err("未找到可匹配的 Codex 模型元数据。请先使用官方模式刷新模型列表，再重试切换；现有配置已保留。".into());
+        return Err(format!(
+            "未找到可匹配的 Codex 模型元数据。请刷新官方模型缓存，或补充模型目录后重试。未匹配的 ID：{}。现有配置已保留。",
+            unmatched_ids.join("、")
+        ));
     }
-    Ok(serde_json::json!({"models": models}))
+    Ok(ModelCatalog {
+        models,
+        unmatched_ids,
+    })
 }
 
+#[cfg(test)]
 fn install_proxy_catalog(
     home: &Path,
     doc: &mut DocumentMut,
     ids: &[String],
-) -> Result<usize, String> {
+) -> Result<ModelCatalog, String> {
+    let catalog = prepare_catalog(home, ids)?;
+    save_catalog(home, doc, &catalog)?;
+    Ok(catalog)
+}
+
+fn prepare_catalog(home: &Path, ids: &[String]) -> Result<ModelCatalog, String> {
     let catalog_path = home.join(MODEL_CATALOG);
+    let bundled = catalog_update::public_models(home);
     let mut sources = Vec::new();
-    // The account cache is the latest authority; an earlier Swidex catalog is
-    // only a fallback for metadata absent from the newer account cache.
-    for path in [catalog_path.clone(), home.join(".codex/models_cache.json")] {
+    // A previous output must not mask upgraded bundled metadata. Keep its
+    // visibility restrictions if the original account cache is unavailable.
+    let previous = fs::read(&catalog_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let (visible, restricted): (Vec<_>, Vec<_>) = previous
+        .as_ref()
+        .and_then(|v| v.get("models")?.as_array())
+        .into_iter()
+        .flatten()
+        .partition(|m| m["visibility"] == "list");
+    sources.push(serde_json::json!({"models": visible}));
+    sources.push(bundled);
+    sources.push(serde_json::json!({"models": restricted}));
+    for path in [
+        home.join(MODEL_CATALOG_SUPPLEMENT),
+        home.join(".codex/models_cache.json"),
+    ] {
         if let Ok(bytes) = fs::read(path) {
             if let Ok(source) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 sources.push(source);
@@ -988,21 +1055,47 @@ fn install_proxy_catalog(
         }
     }
     let catalog = build_model_catalog(ids, &sources)?;
+    if !catalog.models.iter().any(|m| m["visibility"] == "list") {
+        return Err("没有可见的对话模型。请检查中转站模型权限或更新模型库。".into());
+    }
+    Ok(catalog)
+}
+
+fn save_catalog(home: &Path, doc: &mut DocumentMut, catalog: &ModelCatalog) -> Result<(), String> {
+    let catalog_path = home.join(MODEL_CATALOG);
     fs::create_dir_all(home.join(".swidex")).map_err(to_string_err)?;
     let current = doc.get("model_catalog_json").and_then(|v| v.as_str());
-    if current != catalog_path.to_str() {
-        let state = serde_json::json!({"previous": current});
-        write_atomic(
-            &home.join(MODEL_CATALOG_STATE),
-            &serde_json::to_vec_pretty(&state).map_err(to_string_err)?,
-        )?;
+    let state_path = home.join(MODEL_CATALOG_STATE);
+    let mut state: serde_json::Value = if current == catalog_path.to_str() {
+        serde_json::from_slice(&fs::read(&state_path).map_err(to_string_err)?)
+            .map_err(to_string_err)?
+    } else {
+        serde_json::json!({"previous": current})
+    };
+    let selected = doc.get("model").and_then(|v| v.as_str());
+    if selected.is_none() || selected == state["automaticModel"].as_str() {
+        let default = catalog
+            .models
+            .iter()
+            .filter(|m| m["visibility"] == "list")
+            .min_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX))
+            .and_then(|m| m["slug"].as_str())
+            .ok_or("找不到默认模型")?;
+        doc["model"] = value(default);
+        state["automaticModel"] = serde_json::json!(default);
+    } else {
+        state["automaticModel"] = serde_json::Value::Null;
     }
+    write_atomic(
+        &state_path,
+        &serde_json::to_vec_pretty(&state).map_err(to_string_err)?,
+    )?;
     write_atomic(
         &catalog_path,
         &serde_json::to_vec_pretty(&catalog).map_err(to_string_err)?,
     )?;
     doc["model_catalog_json"] = value(catalog_path.to_string_lossy().as_ref());
-    Ok(catalog["models"].as_array().unwrap().len())
+    Ok(())
 }
 
 fn restore_model_catalog(home: &Path, doc: &mut DocumentMut) -> Result<(), String> {
@@ -1012,6 +1105,11 @@ fn restore_model_catalog(home: &Path, doc: &mut DocumentMut) -> Result<(), Strin
     }
     let bytes = fs::read(home.join(MODEL_CATALOG_STATE)).map_err(to_string_err)?;
     let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(to_string_err)?;
+    if let Some(auto) = state["automaticModel"].as_str() {
+        if doc.get("model").and_then(|m| m.as_str()) == Some(auto) {
+            doc.as_table_mut().remove("model");
+        }
+    }
     if let Some(previous) = state.get("previous").and_then(|v| v.as_str()) {
         doc["model_catalog_json"] = value(previous);
     } else {
@@ -1037,22 +1135,58 @@ fn remove_proxy_state(doc: &mut DocumentMut) {
     }
 }
 
-fn upsert_proxy_provider(doc: &mut DocumentMut, url: &str) {
+fn upsert_proxy_provider(
+    doc: &mut DocumentMut,
+    url: &str,
+    profile_id: Option<&str>,
+) -> Result<(), String> {
     if !doc.as_table().contains_key("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
+    }
+    if doc["model_providers"].get("codex").is_none() {
+        doc["model_providers"]["codex"] = Item::Table(Table::new());
     }
     doc["model_providers"]["codex"]["name"] = value("codex");
     doc["model_providers"]["codex"]["wire_api"] = value("responses");
     doc["model_providers"]["codex"]["requires_openai_auth"] = value(false);
     doc["model_providers"]["codex"]["base_url"] = value(url);
     doc["model_providers"]["codex"]["supports_websockets"] = value(false);
-    doc["model_providers"]["codex"]["env_key"] = value("CODEX_API_KEY");
+    let provider = doc["model_providers"]["codex"]
+        .as_table_like_mut()
+        .ok_or("供应商配置格式无效。")?;
+    provider.remove("env_key");
+    provider.remove("auth");
+    if let Some(profile_id) = profile_id {
+        let account = keychain_account(profile_id)?;
+        let mut args = toml_edit::Array::new();
+        for arg in [
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            account.as_str(),
+            "-w",
+        ] {
+            args.push(arg);
+        }
+        let mut auth = Table::new();
+        auth["command"] = value("/usr/bin/security");
+        auth["args"] = value(args);
+        auth["timeout_ms"] = value(60000);
+        provider.insert("auth", Item::Table(auth));
+    } else {
+        provider.insert("env_key", value("CODEX_API_KEY"));
+    }
+    Ok(())
 }
 
 fn upsert_official_history_provider(doc: &mut DocumentMut) {
     doc.as_table_mut().remove("openai_base_url");
     if !doc.as_table().contains_key("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
+    }
+    if doc["model_providers"].get("codex").is_none() {
+        doc["model_providers"]["codex"] = Item::Table(Table::new());
     }
     doc["model_providers"]["codex"]["name"] = value("OpenAI");
     doc["model_providers"]["codex"]["wire_api"] = value("responses");
@@ -1061,10 +1195,11 @@ fn upsert_official_history_provider(doc: &mut DocumentMut) {
     if let Some(provider) = doc
         .get_mut("model_providers")
         .and_then(|item| item.get_mut("codex"))
-        .and_then(|item| item.as_table_mut())
+        .and_then(|item| item.as_table_like_mut())
     {
         provider.remove("base_url");
         provider.remove("env_key");
+        provider.remove("auth");
     }
 }
 
@@ -1078,7 +1213,8 @@ fn is_official_history_provider(provider: Option<&Item>) -> bool {
         .unwrap_or(false);
     let has_base_url = provider.get("base_url").and_then(|v| v.as_str()).is_some();
     let has_env_key = provider.get("env_key").and_then(|v| v.as_str()).is_some();
-    requires_openai_auth && !has_base_url && !has_env_key
+    let has_command_auth = provider.get("auth").is_some();
+    requires_openai_auth && !has_base_url && !has_env_key && !has_command_auth
 }
 
 fn is_proxy_history_provider(provider: Option<&Item>) -> bool {
@@ -1965,14 +2101,6 @@ fn redact_line(line: &str) -> String {
     out
 }
 
-fn mask_key(key: &str) -> String {
-    if key.len() <= 10 {
-        "***".to_string()
-    } else {
-        format!("{}...{}", &key[..6], &key[key.len() - 4..])
-    }
-}
-
 fn report_results(report: &DoctorReport) -> Vec<String> {
     vec![
         format!("doctor: {}", report.conclusion),
@@ -2072,11 +2200,65 @@ mod tests {
         .unwrap();
         assert_eq!(ids.len(), 3);
         let catalog = build_model_catalog(&ids, &[source.clone()]).unwrap();
-        assert_eq!(catalog["models"].as_array().unwrap().len(), 2);
-        assert_eq!(catalog["models"][0], source["models"][0]);
-        assert_eq!(catalog["models"][1]["visibility"], "hide");
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0], source["models"][0]);
+        assert_eq!(catalog.models[1]["visibility"], "hide");
+        assert_eq!(catalog.unmatched_ids, ["gpt-image-2"]);
         assert!(parse_proxy_model_ids(&serde_json::json!({"data":[]})).is_err());
         assert!(parse_proxy_model_ids(&serde_json::json!({"error":"unauthorized"})).is_err());
+    }
+
+    #[test]
+    fn catalog_uses_bundled_models_and_loads_new_metadata_on_retry() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let mut doc = DocumentMut::new();
+        let ids = vec!["gpt-6.2-astra".into(), "new-model".into()];
+
+        let catalog = install_proxy_catalog(home, &mut doc, &ids).unwrap();
+        assert_eq!(catalog.models[0]["slug"], "gpt-6.2-astra");
+        assert_eq!(catalog.unmatched_ids, ["new-model"]);
+
+        fs::write(
+            home.join(MODEL_CATALOG_SUPPLEMENT),
+            r#"{"models":[{"slug":"new-model","visibility":"list","context_window":42}]}"#,
+        )
+        .unwrap();
+        let catalog = install_proxy_catalog(home, &mut doc, &ids).unwrap();
+        assert!(catalog.unmatched_ids.is_empty());
+        assert_eq!(catalog.models[1]["context_window"], 42);
+
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/models_cache.json"),
+            r#"{"models":[{"slug":"new-model","visibility":"list","context_window":123}]}"#,
+        )
+        .unwrap();
+        let catalog = install_proxy_catalog(home, &mut doc, &ids).unwrap();
+        assert_eq!(catalog.models[1]["context_window"], 123);
+    }
+
+    #[test]
+    fn catalog_upgrades_visible_entries_without_exposing_hidden_models() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(home.join(".swidex")).unwrap();
+        fs::write(
+            home.join(MODEL_CATALOG),
+            r#"{"models":[
+            {"slug":"gpt-6.3-astra","visibility":"list","context_window":1},
+            {"slug":"gpt-5.6-sol","visibility":"hide"},
+            {"slug":"legacy","visibility":"list"}
+        ]}"#,
+        )
+        .unwrap();
+        let ids = ["gpt-6.3-astra", "gpt-5.6-sol", "legacy", "gpt-5.5"].map(String::from);
+        let catalog = install_proxy_catalog(home, &mut DocumentMut::new(), &ids).unwrap();
+        assert!(catalog.unmatched_ids.is_empty());
+        assert!(catalog.models[0]["context_window"].as_u64().unwrap() > 1);
+        assert_eq!(catalog.models[1]["visibility"], "hide");
+        assert_eq!(catalog.models[2]["slug"], "legacy");
+        assert_eq!(catalog.models[3]["slug"], "gpt-5.5");
     }
 
     #[test]
@@ -2086,7 +2268,7 @@ mod tests {
         fs::create_dir_all(home.join(".codex")).unwrap();
         fs::write(
             home.join(".codex/models_cache.json"),
-            r#"{"models":[{"slug":"new-model","context_window":42}]}"#,
+            r#"{"models":[{"slug":"new-model","visibility":"list","context_window":42}]}"#,
         )
         .unwrap();
         let mut doc = "model_catalog_json = '/custom/catalog.json'\nmodel = 'my-choice'\n"
@@ -2110,6 +2292,89 @@ mod tests {
         install_proxy_catalog(home, &mut doc, &ids).unwrap();
         restore_model_catalog(home, &mut doc).unwrap();
         assert!(doc.get("model_catalog_json").is_none());
+    }
+
+    #[test]
+    fn hidden_only_relay_does_not_replace_an_existing_catalog() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let mut doc = DocumentMut::new();
+        install_proxy_catalog(home, &mut doc, &["gpt-6.3-astra".into()]).unwrap();
+        let before = fs::read(home.join(MODEL_CATALOG)).unwrap();
+        fs::write(
+            home.join(MODEL_CATALOG_SUPPLEMENT),
+            r#"{"models":[{"slug":"gpt-5.6-sol","visibility":"hide"}]}"#,
+        )
+        .unwrap();
+        assert!(install_proxy_catalog(home, &mut doc, &["gpt-5.6-sol".into()]).is_err());
+        assert_eq!(before, fs::read(home.join(MODEL_CATALOG)).unwrap());
+        assert_eq!(doc["model"].as_str(), Some("gpt-6.3-astra"));
+    }
+
+    #[test]
+    fn fresh_install_selects_a_visible_model_and_restores_unset_default() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let mut doc = DocumentMut::new();
+        install_proxy_catalog(home, &mut doc, &["unknown".into(), "gpt-6.3-astra".into()]).unwrap();
+        assert_eq!(doc["model"].as_str(), Some("gpt-6.3-astra"));
+        install_proxy_catalog(home, &mut doc, &["gpt-5.5".into()]).unwrap();
+        assert_eq!(doc["model"].as_str(), Some("gpt-5.5"));
+        restore_model_catalog(home, &mut doc).unwrap();
+        assert!(doc.get("model").is_none());
+        assert!(!home.join(AUTH_FILE).exists());
+        assert!(!home.join(".codex/models_cache.json").exists());
+    }
+
+    #[test]
+    fn keychain_provider_config_round_trips_without_account_credentials() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        ensure_codex_dir(home).unwrap();
+        let mut doc = DocumentMut::new();
+        upsert_proxy_provider(&mut doc, "https://relay.example/v1", Some("profile-1")).unwrap();
+        set_model_provider(&mut doc, "codex");
+        let provider = &doc["model_providers"]["codex"];
+        assert_eq!(provider["requires_openai_auth"].as_bool(), Some(false));
+        assert!(provider.get("env_key").is_none());
+        assert_eq!(
+            provider["auth"]["command"].as_str(),
+            Some("/usr/bin/security")
+        );
+        let args = provider["auth"]["args"].as_array().unwrap();
+        assert_eq!(
+            args.get(4).unwrap().as_str(),
+            Some("swidex-provider-profile-1")
+        );
+        assert!(is_proxy_history_provider(Some(provider)));
+        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
+        assert!(!home.join(AUTH_FILE).exists());
+        upsert_official_history_provider(&mut doc);
+        assert!(doc["model_providers"]["codex"].get("auth").is_none());
+        assert!(is_official_history_provider(Some(
+            &doc["model_providers"]["codex"]
+        )));
+        upsert_proxy_provider(&mut doc, "https://relay.example/v1", None).unwrap();
+        assert!(doc["model_providers"]["codex"].get("auth").is_none());
+        assert_eq!(
+            doc["model_providers"]["codex"]["env_key"].as_str(),
+            Some("CODEX_API_KEY")
+        );
+    }
+
+    #[test]
+    fn configuring_provider_preserves_existing_auth_file() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        ensure_codex_dir(home).unwrap();
+        let original = b"{\"tokens\":{\"access_token\":\"example\"}}";
+        fs::write(home.join(AUTH_FILE), original).unwrap();
+        let mut doc = DocumentMut::new();
+        upsert_proxy_provider(&mut doc, "https://relay.example/v1", Some("profile-1")).unwrap();
+        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
+        remove_proxy_state(&mut doc);
+        write_config(&home.join(CONFIG_FILE), &doc).unwrap();
+        assert_eq!(fs::read(home.join(AUTH_FILE)).unwrap(), original);
     }
 
     #[test]
