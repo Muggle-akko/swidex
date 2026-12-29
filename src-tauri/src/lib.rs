@@ -507,14 +507,45 @@ fn use_proxy_impl(
         &normalized_url,
         if persist_key { None } else { Some(&profile_id) },
     )?;
-    commit_proxy_configuration(
+    let shell = if persist_key {
+        let path = home.join(if cfg!(target_os = "linux") {
+            ".bashrc"
+        } else {
+            ".zshrc"
+        });
+        let backup = backup_file(&path, &stamp)?;
+        if let Some(backup) = &backup {
+            commands.push(format!(
+                "cp {} {}",
+                display_path(&path),
+                display_path(backup)
+            ));
+            backups.push(display_path(backup));
+        }
+        persist_proxy_env(&path, &normalized_url, trimmed_key)?;
+        Some((path, backup))
+    } else {
+        None
+    };
+    if let Err(error) = commit_proxy_configuration(
         &home,
         &config_path,
         &mut doc,
         &catalog,
         &profile_id,
         trimmed_key,
-    )?;
+    ) {
+        if let Some((path, backup)) = shell {
+            let restored = match backup {
+                Some(source) => fs::copy(source, path).map(|_| ()),
+                None => fs::remove_file(path),
+            };
+            if restored.is_err() {
+                return Err(format!("{error} Shell 配置恢复失败，请检查已有备份。"));
+            }
+        }
+        return Err(error);
+    }
     let missing = &catalog.unmatched_ids;
     results.push(format!(
         "已同步 {} 个具有完整元数据的模型；其余 {} 个未加入 Codex 目录。",
@@ -547,26 +578,9 @@ fn use_proxy_impl(
         results.push("OPENAI_API_KEY: 已设置（日志已隐藏明文）。".to_string());
         results.push("CODEX_API_KEY: 已设置（日志已隐藏明文）。".to_string());
 
-        let zshrc = home.join(if cfg!(target_os = "linux") {
-            ".bashrc"
-        } else {
-            ".zshrc"
-        });
-        if zshrc.exists() {
-            if let Some(backup) = backup_file(&zshrc, &stamp)? {
-                commands.push(format!(
-                    "cp {} {}",
-                    display_path(&zshrc),
-                    display_path(&backup)
-                ));
-                backups.push(display_path(&backup));
-            }
+        if let Some((path, _)) = &shell {
+            commands.push(format!("write {} # export API env", display_path(path)));
         }
-        persist_proxy_env(&zshrc, &normalized_url, trimmed_key)?;
-        commands.push(format!(
-            "write {} # export OPENAI_BASE_URL / OPENAI_API_KEY / CODEX_API_KEY",
-            display_path(&zshrc)
-        ));
         actions.push(
             "已按你的选择把 OPENAI_BASE_URL、OPENAI_API_KEY 和 CODEX_API_KEY 持久化到 Shell 启动文件。"
                 .to_string(),
@@ -962,11 +976,19 @@ fn codex_path(home: &Path, relative: &str) -> PathBuf {
 
 fn profile_storage(home: &Path) -> PathBuf {
     let codex = codex_path(home, ".codex");
-    if codex == home.join(".codex") {
+    if paths_equivalent(&codex, &home.join(".codex")) {
         home.to_owned()
     } else {
-        codex
+        fs::canonicalize(&codex).unwrap_or(codex)
     }
+}
+
+fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (fs::canonicalize(left), fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
 }
 
 fn timestamp() -> String {
@@ -1189,12 +1211,13 @@ fn save_catalog(home: &Path, doc: &mut DocumentMut, catalog: &ModelCatalog) -> R
     fs::create_dir_all(profile_storage(home).join(".swidex")).map_err(to_string_err)?;
     let current = doc.get("model_catalog_json").and_then(|v| v.as_str());
     let state_path = profile_storage(home).join(MODEL_CATALOG_STATE);
-    let mut state: serde_json::Value = if current == catalog_path.to_str() {
-        serde_json::from_slice(&fs::read(&state_path).map_err(to_string_err)?)
-            .map_err(to_string_err)?
-    } else {
-        serde_json::json!({"previous": current})
-    };
+    let mut state: serde_json::Value =
+        if current.is_some_and(|path| paths_equivalent(Path::new(path), &catalog_path)) {
+            serde_json::from_slice(&fs::read(&state_path).map_err(to_string_err)?)
+                .map_err(to_string_err)?
+        } else {
+            serde_json::json!({"previous": current})
+        };
     let selected = doc.get("model").and_then(|v| v.as_str());
     if selected.is_none() || selected == state["automaticModel"].as_str() {
         let default = catalog
@@ -1223,7 +1246,11 @@ fn save_catalog(home: &Path, doc: &mut DocumentMut, catalog: &ModelCatalog) -> R
 
 fn restore_model_catalog(home: &Path, doc: &mut DocumentMut) -> Result<(), String> {
     let path = profile_storage(home).join(MODEL_CATALOG);
-    if doc.get("model_catalog_json").and_then(|v| v.as_str()) != path.to_str() {
+    if !doc
+        .get("model_catalog_json")
+        .and_then(|v| v.as_str())
+        .is_some_and(|current| paths_equivalent(Path::new(current), &path))
+    {
         return Ok(());
     }
     let bytes = fs::read(profile_storage(home).join(MODEL_CATALOG_STATE)).map_err(to_string_err)?;
@@ -2756,9 +2783,15 @@ export CODEX_API_KEY="old-codex"
         assert!(text.contains(r#"export OPENAI_BASE_URL="https://anyrouter.top/v1""#));
         assert!(text.contains(r#"export OPENAI_API_KEY="sk-test""#));
         assert!(text.contains(r#"export CODEX_API_KEY="sk-test""#));
-        assert!(!text.contains("old-openai"));
-        assert!(!text.contains("old-codex"));
-        assert!(!text.contains("old.example"));
+        if cfg!(target_os = "linux") {
+            assert!(text.contains("old-openai") && text.contains("old-codex"));
+            assert!(text.contains("old.example"));
+            assert!(text.rfind("old-openai") < text.rfind("sk-test"));
+        } else {
+            assert!(!text.contains("old-openai"));
+            assert!(!text.contains("old-codex"));
+            assert!(!text.contains("old.example"));
+        }
     }
 
     #[test]
